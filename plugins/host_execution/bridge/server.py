@@ -46,7 +46,7 @@ from plugins.host_execution.contract import (
     TerminalBackend, UnknownExecutionError, UnknownTerminalError
 )
 from ..process_runtime import ShellProcessManager
-from .egress import HostEgress, parse_tcp_mss
+from .egress import EgressProxy, HostEgress, parse_tcp_mss
 from .path_info import PathInfoOperation
 from .filesystem import (
     FileByteAccess,
@@ -794,6 +794,7 @@ async def serve(
     bridge_python: Path,
     egress_dir: Path | None = None,
     tcp_mss: int | None = None,
+    egress_proxy: EgressProxy | None = None,
 ) -> None:
     """Serve one private UDS and clean every leased process on shutdown."""
 
@@ -805,7 +806,7 @@ async def serve(
         socket_path.unlink()
 
     # 2. 启动 RPC 与 lease watchdog，再发布仅 owner 可访问的 socket。
-    egress = None if egress_dir is None else HostEgress(egress_dir, tcp_mss=tcp_mss)
+    egress = None if egress_dir is None else HostEgress(egress_dir, tcp_mss=tcp_mss, proxy=egress_proxy)
     service = HostBridgeService(
         token,
         lease_timeout_s,
@@ -924,10 +925,16 @@ async def main(arguments: tuple[str, ...], *, workspace: Path, config_path: Path
     args = parser.parse_args(arguments)
     try:
         tcp_mss = parse_tcp_mss(os.environ.get("AKASHIC_HOST_EGRESS_TCP_MSS", ""))
+        egress_proxy = EgressProxy.parse(
+            os.environ.get("AKASHIC_HOST_EGRESS_SOCKS_PORT", ""),
+            os.environ.get("AKASHIC_HOST_EGRESS_PROXY_HOSTS", ""),
+        )
     except ValueError as error:
         parser.error(str(error))
     if tcp_mss is not None and args.egress_dir is None:
         parser.error("配置宿主出口 TCP MSS 时必须启用 --egress-dir")
+    if egress_proxy is not None and args.egress_dir is None:
+        parser.error("配置宿主出口代理时必须启用 --egress-dir")
     token = args.token_file.read_text(encoding="utf-8").strip()
     await serve(
         args.socket.resolve(),
@@ -940,6 +947,7 @@ async def main(arguments: tuple[str, ...], *, workspace: Path, config_path: Path
         args.bridge_python.absolute(),
         None if args.egress_dir is None else args.egress_dir.resolve(),
         tcp_mss,
+        egress_proxy,
     )
     return 0
 
