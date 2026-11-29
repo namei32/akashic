@@ -3,8 +3,10 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import socket
 import stat
+from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 
@@ -14,13 +16,57 @@ logger = logging.getLogger(__name__)
 
 # 宿主出口：声明了 host_egress 的 Workload 经这个 SOCKS5 入口访问网络（只有 CONNECT，无认证）。
 # 监听 unix socket，不占宿主端口、不经宿主防火墙；连接由宿主上的本进程发起，
-# 所以 localhost 是宿主本机，域名按宿主的 DNS 解析，内网和外网也和宿主看到的一样。
+# 默认按宿主 DNS 解析，localhost 是宿主本机。只有显式配置的域名才交给本机 SOCKS5。
 EGRESS_SOCKET_NAME = "socks.sock"
 _CONNECT_TIMEOUT_S = 30.0
 _CHUNK = 65536
 # 看守间隔即入口丢失后的最长恢复时间。
 _WATCH_INTERVAL_S = 2.0
 _PROBE_TIMEOUT_S = 1.0
+_DNS_NAME = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+")
+
+
+@dataclass(frozen=True, slots=True)
+class EgressProxy:
+    """宿主显式配置的无认证环回 SOCKS5，仅匹配指定的 443 目的域名。"""
+
+    port: int
+    hosts: frozenset[str]
+
+    @classmethod
+    def parse(cls, port: str, hosts: str) -> EgressProxy | None:
+        if not port and not hosts:
+            return None
+        if not (port.isascii() and port.isdecimal() and len(port) <= 5 and 1 <= int(port) <= 65535):
+            raise ValueError("AKASHIC_HOST_EGRESS_SOCKS_PORT 必须是 1 到 65535 的整数")
+        entries = frozenset(host.strip().lower().removesuffix(".") for host in hosts.split(","))
+        if any(len(host) > 253 or not _DNS_NAME.fullmatch(host) or host.rsplit(".", 1)[-1].isdecimal()
+               for host in entries):
+            raise ValueError("AKASHIC_HOST_EGRESS_PROXY_HOSTS 必须是逗号分隔的完整 ASCII DNS 域名，不接受通配符或 IP")
+        return cls(int(port), entries)
+
+    def matches(self, host: str, port: int) -> bool:
+        return port == 443 and host.lower().removesuffix(".") in self.hosts
+
+    async def connect(self, host: str, port: int) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        reader, writer = await asyncio.open_connection("127.0.0.1", self.port)
+        try:
+            writer.write(b"\x05\x01\x00")
+            await writer.drain()
+            if await reader.readexactly(2) != b"\x05\x00":
+                raise OSError("本机 SOCKS5 入口未接受无认证协商")
+            # 保留客户端给的 DNS 名称，由上游代理解析，不使用宿主 getaddrinfo 的结果。
+            name = host.encode("ascii")
+            writer.write(bytes((5, 1, 0, 3, len(name))) + name + port.to_bytes(2, "big"))
+            await writer.drain()
+            version, status, reserved, kind = await reader.readexactly(4)
+            if (version, status, reserved) != (5, 0, 0) or await _read_host(reader, kind) is None:
+                raise OSError("本机 SOCKS5 入口未建立连接")
+            await reader.readexactly(2)
+        except BaseException:
+            writer.close()
+            raise
+        return reader, writer
 
 
 class EgressPathError(RuntimeError):
@@ -30,8 +76,9 @@ class EgressPathError(RuntimeError):
 # 宿主出口的唯一生命周期 owner：绑定 socket，按 inode 看守路径，路径丢失时就地重绑。
 # 已建立的连接属于旧 listener，重绑不打断它们；Bridge、Core 与 Workload 都不需要重启。
 class HostEgress:
-    def __init__(self, directory: Path, *, tcp_mss: int | None = None) -> None:
+    def __init__(self, directory: Path, *, tcp_mss: int | None = None, proxy: EgressProxy | None = None) -> None:
         self._tcp_mss = tcp_mss
+        self._proxy = proxy
         self._directory = directory
         self._path = directory / EGRESS_SOCKET_NAME
         self._server: asyncio.AbstractServer | None = None
@@ -92,7 +139,8 @@ class HostEgress:
             sock.bind(str(self._path))
             # Workload 与 Bridge 用同一个宿主用户身份运行；组可写留给按组授权的部署。
             os.chmod(self._path, 0o660)
-            server = await asyncio.start_unix_server(partial(_handle, tcp_mss=self._tcp_mss), sock=sock)
+            handler = partial(_handle, tcp_mss=self._tcp_mss, proxy=self._proxy)
+            server = await asyncio.start_unix_server(handler, sock=sock)
         except BaseException:
             sock.close()
             raise
@@ -181,7 +229,9 @@ async def _connect(host: str, port: int, tcp_mss: int | None) -> tuple[asyncio.S
 
 
 # 一条连接：协商无认证，读 CONNECT 目标，在宿主上连过去，然后双向转发到任一侧关闭。
-async def _handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, *, tcp_mss: int | None) -> None:
+async def _handle(
+    reader: asyncio.StreamReader, writer: asyncio.StreamWriter, *, tcp_mss: int | None, proxy: EgressProxy | None,
+) -> None:
     upstream: asyncio.StreamWriter | None = None
     try:
         # 1. 协商：只接受"无认证"。
@@ -198,12 +248,14 @@ async def _handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, *,
         if version != 5 or command != 1 or host is None:
             writer.write(_reply(7 if host is not None else 8))
             return
-        # 3. 在宿主上连接目标；失败按"拒绝连接"回复，浏览器显示连接失败。
+        # 3. 命中只尝试代理；未命中沿原宿主路径（包括其 MSS 设置），不在两者之间回落。
+        if proxy is not None and proxy.matches(host, port):
+            connect = proxy.connect(host, port)
+        else:
+            connect = _connect(host, port, tcp_mss)
         try:
-            upstream_reader, upstream = await asyncio.wait_for(
-                _connect(host, port, tcp_mss), _CONNECT_TIMEOUT_S
-            )
-        except (OSError, TimeoutError):
+            upstream_reader, upstream = await asyncio.wait_for(connect, _CONNECT_TIMEOUT_S)
+        except (OSError, TimeoutError, asyncio.IncompleteReadError):
             writer.write(_reply(5))
             return
         writer.write(_reply(0))
