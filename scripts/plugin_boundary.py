@@ -14,7 +14,7 @@ R5  已记录为「文档承诺、代码未实现」的名字必须保持不存�
 R6  同名 ServiceKey 只允许一处声明；公共合同必须明确值类型。
 R7～R8 Core key 只能由 Core 提供；Core 不导入插件合同。
 R9  Core 装配/宿主没有领域标识符或运行时字面量。
-R10 Core 固定为九个中立 key，均由 Core 独占。
+R10 Core 固定为八个中立 key（0155 删除 executor 后），均由 Core 独占。
 R11 SQLite 只由中立宿主/迁移函数打开；Web 框架只在 web_shell。
 R12 UI 宿主不点名插件：宿主插件只导入基础设施合同，聊天前端与宿主不按插件 ID 取用功能。
 R14 分层：每个插件在 `plugin_boundary.toml` 的 [tiers] 声明 core 或 extra；
@@ -64,7 +64,7 @@ PLUGIN_ROOT = "plugins"
 
 # 冻结既有公开模块，不给目录内未来新增的实现自动授予公开资格。
 # 这是兼容清单，不证明其中每个对象已经原子化；扩张须单独评审 owner。
-# admission/channel_io/config_input/execution/requests/ui 六个窄合同的 owner
+# config_input/execution/requests 等窄合同的 owner
 # 与评审出处见 docs/design/plugin-boundary-foundation.md §9.37。
 PLUGIN_ALLOWED_MODULES = frozenset({
     "core.error_context",
@@ -72,11 +72,9 @@ PLUGIN_ALLOWED_MODULES = frozenset({
     # the host; it is not a business implementation or plugin-name exception.
     "agent.migrations.context",
     "agent.plugin_composition",
-    "agent.plugin_composition.admission",
     "agent.plugin_composition.config_input",
     "agent.plugin_composition.context",
     "agent.plugin_composition.credentials",
-    "agent.plugin_composition.deliveries",
     "agent.plugin_composition.diagnostics",
     "agent.plugin_composition.effect",
     "agent.plugin_composition.events",
@@ -689,7 +687,10 @@ def check_core_ownership(imports: list[Import], sources: dict[str, str], previou
         errors.extend(f"R9: 相对基线新增领域依赖: {item}"
                       for item in sorted(findings - core_domain_findings(previous)))
     if set(core_keys) != CORE_KEYS:
-        errors.append(f"R10: Core 必须恰好声明 9 个 key; 多余={sorted(set(core_keys) - CORE_KEYS)}, 缺少={sorted(CORE_KEYS - set(core_keys))}")
+        errors.append(
+            f"R10: Core 必须恰好声明 {len(CORE_KEYS)} 个 key; "
+            f"多余={sorted(set(core_keys) - CORE_KEYS)}, 缺少={sorted(CORE_KEYS - set(core_keys))}"
+        )
     capabilities = load_policy().get("capabilities", {})
     for key in core_keys:
         if capabilities.get(key, {}).get("role") != "core":
@@ -947,7 +948,7 @@ def run_check(base: str | None = None) -> int:
         f"R2={counts['R2']}/{len(baseline.get('R2', []))} "
         f"R3={counts['R3']}/{len(baseline.get('R3', []))} "
         f"R7=0 R8=0 R9={len(core_domain_findings(current_sources))}/{len(baseline.get('R9', []))} "
-        f"R10=9 R11=0 R12={ui_count}/{len(ui_known)} R13=0 "
+        f"R10={len(CORE_KEYS)} R11=0 R12={ui_count}/{len(ui_known)} R13=0 "
         f"R14={counts['R14']}/{len(baseline.get('R14', []))}（静态约束；不替代运行验收）"
     )
     return 0

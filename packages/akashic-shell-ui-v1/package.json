@@ -16,6 +16,6 @@
   "license": "MIT",
   "akashic": {
     "kind": "contract",
-    "provider": "akashic_clients"
+    "provider": "shell_ui"
   }
 }
