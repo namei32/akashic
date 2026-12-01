@@ -4,6 +4,7 @@
 - 日期：2026-09-07
 - 关联条款：RUN-003、RUN-008、SES-003～SES-005、SH-002
 - 调整：[Message/plugins 设计](../design/0902-reviewed-v4.md) 第 7.4 节原先等待真实结果或 unknown 的 abandon 语义
+- 后续补充：[0100](0100-message-tool-calls-recover-at-turn-granularity.md)（默认消息工具调用按 Turn 粒度恢复）
 
 ## 背景与决定
 

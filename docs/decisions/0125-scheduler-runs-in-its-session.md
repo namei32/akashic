@@ -1,6 +1,6 @@
 # 0125 · 定时任务在创建它的会话里执行
 
-- 状态：proposed / implemented for review
+- 状态：accepted
 - 日期：2026-10-18
 - 关联条款：SCH-003、MEM-001～MEM-002
 - supersedes：0058 的“每次触发一个独立内部 Session”

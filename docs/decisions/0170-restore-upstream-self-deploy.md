@@ -6,7 +6,7 @@
 
 维护者要求还原上游 Docker 自部署。采用上游的部署 Skill 和用户 systemd worker。会话使用 GitHub CLI 核验
 PR 并按上游策略 squash，读取完整 main SHA 后只调用一次 `akashic-release submit`。宿主 worker 拉取并构建
-目标，在同一任务中移交目标发布器，沿 0091 核对最终送达、排空、关闭、启动与回退。fork 仍以维护者
+目标，在同一任务中移交目标发布器，沿 [0091（Shell 自部署）](0091-shell-self-deployment.md) 核对最终送达、排空、关闭、启动与回退。fork 仍以维护者
 仓库为发布来源，实例路径由实际运行配置解析。
 
 这个入口沿用上游的信任前提。启用前，部署者需要明确为运行身份配置 GitHub、Docker、mise 和系统服务权限。

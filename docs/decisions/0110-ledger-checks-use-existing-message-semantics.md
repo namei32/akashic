@@ -1,6 +1,6 @@
 # 0110 · Ledger 检查沿用现有消息语义
 
-- 状态：proposed / implemented for review
+- 状态：accepted
 - 日期：2026-10-11
 - 依据：#1179 P2e；用户授权自主决定，重大决定独立 PR。
 

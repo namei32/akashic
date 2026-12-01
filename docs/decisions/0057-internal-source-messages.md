@@ -4,10 +4,11 @@
 - 日期：2026-09-06
 - 关联条款：SEC-011、SES-003～SES-005、MEM-001～MEM-002
 - supersedes：0041 对 Subagent/Wake 内部推理采用 in_memory 的选择
+- 后续勘误：Wake 已由 [0149](0149-watch-replaces-wake.md) 移除，Subagent 独立内部 Session 合同保留
 
 ## 背景与决定
 
-完整工具调用必须先保存原 binding 与参数，才能在崩溃后查询原效果。旧内部执行只保存部分 control Turn 记录，不能提供完整 Message 恢复事实。维护者确认两类来源使用独立内部 Session 正常落库；可观察合同由 SEC-011 拥有。这是独立批准，不扩大 0055 原本只适用于 Scheduler 的授权。
+完整工具调用必须先保存原 binding 与参数，才能在崩溃后查询原效果。旧内部执行只保存部分 control Turn 记录，不能提供完整 Message 恢复事实。维护者确认两类来源使用独立内部 Session 正常落库；可观察合同由 SEC-011 拥有。这是独立批准，不扩大 [0058](0058-scheduler-keeps-internal-messages.md) 原本只适用于 Scheduler 的授权。
 
 ## Subagent 回传
 

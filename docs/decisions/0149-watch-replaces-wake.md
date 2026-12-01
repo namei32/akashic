@@ -1,6 +1,6 @@
 # 0149 · 值班（watch）取代 Wake：便宜模型看流，主 Agent 自己决定做什么
 
-- 状态：proposed / implemented for review
+- 状态：accepted
 - 日期：2026-11-11
 - 关联条款：PRO-003、PRO-005、PRO-006、SEC-011、PLG-014、PLG-016、TST-001
 - supersedes：0040、0049

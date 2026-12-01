@@ -1,6 +1,6 @@
 # 0135 · 模型连接的额度由驱动可选提供
 
-- 状态：accepted / implemented for review
+- 状态：accepted
 - 日期：2026-10-28
 - 关联：设置 → 模型、用量；参考 magpie（yetone/magpie）的额度卡片
 

@@ -1,6 +1,6 @@
 # 0132 · Computer 不再接管：谁在动谁用
 
-- 状态：proposed / implemented for review
+- 状态：accepted
 - 日期：2026-10-24
 - 关联：替代 [0092](0092-computer-viewing-and-control.md) 的接管与只读规则；PLG-017、WEBUI-008
 

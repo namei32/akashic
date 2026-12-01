@@ -4,6 +4,7 @@
 - 日期：2026-08-29
 - supersedes：0027 中 Core 拥有模型 generation manager 的部分；0039 中 Core 直接冻结模型 generation 的部分
 - 关联条款：RUN-005～RUN-012、ONB-001、PLG-003、PLG-014、PLG-016、WSP-001
+- 后续修订：[0129](0129-plugins-choose-their-models.md) 将四角色收敛为全局默认模型加插件自选模型
 
 ## 背景
 

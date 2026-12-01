@@ -1,6 +1,6 @@
 # 0129 · 模型只留全局默认，插件在自己的设置里选模型
 
-- 状态：proposed / implemented for review
+- 状态：accepted
 - 日期：2026-10-22
 - 关联：RUN-010；替代 models 的 default / agent / fast / vision 四角色
 

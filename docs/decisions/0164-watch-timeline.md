@@ -1,6 +1,6 @@
 # 0164 值班：一条不删的时间线，反复开口的事写成嘱托
 
-状态：proposed / implemented for review
+- 状态：accepted
 
 ## 背景
 

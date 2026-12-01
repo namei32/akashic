@@ -4,6 +4,7 @@
 - 日期：2026-09-09
 - 范围：Tools、Delivery、Wake、scheduler、subagent、Mobile command、Models
 - 取代：旧执行合同中的 `unknown`、`outcome_unknown`、`delivery_unknown`、`uncertain` 状态
+- 后续补充：[0100](0100-message-tool-calls-recover-at-turn-granularity.md)（默认消息工具未结调用报告未知并按 Turn 粒度恢复）
 
 > 2026-10-06：[0092](0092-model-generation-recovers-until-output.md) 调整模型生成恢复：暂时故障可继续原请求，未知计费不再禁止生成重试。下文 Tools、Delivery 和发送效果的原回执限制保持有效。
 

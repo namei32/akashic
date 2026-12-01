@@ -1,8 +1,8 @@
 # 0122 · 工作台终端是用户自己的交互 shell
 
-- 状态：proposed / implemented for review
+- 状态：accepted
 - 日期：2026-10-16
-- 修订：0121（PR #1420，工作台标签）中“终端 = Agent shell 命令回放”的切片
+- 修订：[0121（工作台标签）](0121-conversation-workbench-tabs.md)（PR #1420）中“终端 = Agent shell 命令回放”的切片
 - 关联：WEBUI-008、PLG-016、GOV-004
 
 维护者要求工作台的终端用起来像 kitty：用户在侧栏里自己敲命令，不是查看 Agent 跑过的命令。

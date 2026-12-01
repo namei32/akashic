@@ -1,6 +1,6 @@
 # 0108 · Bundle 是显式组合输入
 
-- 状态：proposed / implemented for review
+- 状态：accepted
 - 日期：2026-10-11
 - 依据：#1179 P4；用户授权自主决定并单独提交重大选择。
 

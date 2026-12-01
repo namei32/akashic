@@ -1,6 +1,6 @@
 # 0136 · 连接的模型范围：全部模型或仅所选
 
-- 状态：accepted / implemented for review
+- 状态：accepted
 - 日期：2026-10-28
 - 关联：设置 → 模型；0135 额度；参考 magpie 的「供应商列表 / 仅所选」
 

@@ -5,7 +5,7 @@
 - 关联条款：ONB-002、PLG-003、PLG-007、PLG-013、PLG-016、PLG-019、MIG-001、STA-001～STA-003
 - supersedes：0074 第 1、3 项的内置组合与逐 ID 迁移审批策略；0080 中源码退役不会改变下一次部署组合的限制
 
-> 后续勘误（插件外移，P1-X）：官方 marketplace 的已装插件迁移由宿主执行，在线安装遇新迁移拒绝；其他 marketplace 仍由插件自理。见 [git-migration-authoring](../design/git-migration-authoring.md)。
+> 后续勘误：[0167](0167-plugins-ship-from-extra.md) 与 [0168](0168-namei-owns-release-sources.md) 将非核心插件拆至 `namei32/akashic-plugins`（extra）由 `pkg` 管理；官方已装插件迁移由宿主执行，在线安装遇新迁移拒绝，见 [git-migration-authoring](../design/git-migration-authoring.md)。
 >
 > 运行输入的归档方式由 [0094](0094-plugin-runtime-uses-installed-files.md) 取代；内置来源、外置选择、数据身份与迁移顺序继续有效。
 

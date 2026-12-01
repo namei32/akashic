@@ -1,6 +1,6 @@
 # 0102 · 服务与公共合同由提供方插件拥有
 
-- 状态：accepted target / implementation
+- 状态：accepted
 - 日期：2026-10-10
 - 依据：[#1179](https://github.com/kachofugetsu09/akashic-agent/issues/1179)
 - 补充：0065、0082、0094；不改变持久事实与外部回执合同。

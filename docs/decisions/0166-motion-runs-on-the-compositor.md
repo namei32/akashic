@@ -1,6 +1,6 @@
 # 0166 动画只落在合成线程：白名单静态检查，运行时探针补漏
 
-状态：accepted / implemented for review
+- 状态：accepted
 
 ## 背景
 

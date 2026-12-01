@@ -1,6 +1,6 @@
 # 0113 · 后台任务完成通知：忙时注入下一步，闲时唤醒原会话
 
-- 状态：proposed / implemented for review
+- 状态：accepted
 - 日期：2026-10-11
 - 补充：[0096](0096-context-reminders-keep-their-first-position.md) 的可回放提醒；Shell 进程 owner 分区。
 - 参考：deepseek-harness `tool-jobs` 的 inject / followup 投递语义与 `maxConsecutiveWakes`。

@@ -1,6 +1,6 @@
 # 0122 · Web 入口守卫是可选插件，本机进程可信
 
-- 状态：proposed / implemented for review
+- 状态：accepted
 - 日期：2026-10-16
 - 关联：修订 [ADR-0017](0017-one-person-companion-security-boundary.md) 第 1 条中“不增加认证、Origin”；PLG 正交原则
 

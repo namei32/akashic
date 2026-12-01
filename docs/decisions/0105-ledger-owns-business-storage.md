@@ -1,6 +1,6 @@
 # 0105 · Ledger 插件拥有业务持久化
 
-- 状态：proposed / implemented for review
+- 状态：accepted
 - 日期：2026-10-11
 - 依据：#1179 边界③；用户授权自主决定，并将重大决定单独提交评审。
 
@@ -30,7 +30,7 @@ Core 不构造这些对象，不发布占位服务，也不保留旧模块转发
 
 五项既有消息迁移移入 Ledger 的离线 Yoyo bundle。ID、依赖、事务设置和 SQL 保持
 原行为；历史实现只依赖 bundle 内冻结的 schema helper，不导入运行插件。
-`migrations/ledger-moves.toml` 保存准确的新旧路径与 SHA-256，门禁同时校验两端。合入后该清单由 ADR-0113 删除，搬迁证据保留在 Git 历史中。
+`migrations/ledger-moves.toml` 保存准确的新旧路径与 SHA-256，门禁同时校验两端。合入后该清单由 [0113（安装边界校验）](0113-verify-bytes-at-install-boundary.md) 删除，搬迁证据保留在 Git 历史中。
 迁移账本中已完成或空库基线声明的依赖可解析，但 receipt 不能被当成步骤执行。
 Core-only 迁移必须先运行它依赖的实际插件步骤，不能跨过尚未落账的依赖。
 

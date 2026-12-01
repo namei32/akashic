@@ -1,6 +1,6 @@
 # 0158 值班：提示词不认识具体状态，叫醒之后有自己的时间
 
-状态：proposed / implemented for review
+- 状态：accepted
 关联条款：PRO-004～PRO-006
 
 ## 背景

@@ -1,6 +1,6 @@
 # 0096 · 不变提醒保留首次使用位置
 
-- 状态：proposed
+- 状态：accepted
 - 日期：2026-10-07
 - 关联条款：CTX-004、CTX-009、SES-005
 - 部分 supersedes：[0052](0052-compaction-and-markdown-memory-are-ordinary-plugins.md) 的末尾位置约定；材料归属、权限与持久资格不变。

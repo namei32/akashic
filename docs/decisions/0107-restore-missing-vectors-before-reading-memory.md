@@ -1,6 +1,6 @@
 # 0107 · 读学习图之前补齐缺失的派生向量
 
-- 状态：proposed / implemented for review
+- 状态：accepted
 - 日期：2026-10-11
 - 依据：#1179 P2f；补全 [0106](0106-derived-vectors-use-separate-storage.md) 的丢库恢复。
 

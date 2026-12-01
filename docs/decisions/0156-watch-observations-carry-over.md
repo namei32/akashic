@@ -1,6 +1,6 @@
 # 0156 值班：看到的和走过的路留进记忆专题，收尾并进已有回合
 
-状态：proposed / implemented for review
+- 状态：accepted
 关联条款：PRO-004～PRO-006
 
 ## 背景

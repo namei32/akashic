@@ -1,6 +1,6 @@
 # 0104 · 公共表示不要求启用 UI runtime
 
-- 状态：proposed / implemented for review
+- 状态：accepted
 - 日期：2026-10-11
 - 依据：#1179 的 headless 和停用验收；本次用户授权自主决定并独立提交评审。
 

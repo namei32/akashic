@@ -1,6 +1,6 @@
 # 0115 Computer 出错后由用户重启电脑
 
-- 状态：proposed / implemented for review（维护者要求补 Computer 的恢复入口，单独 PR）
+- 状态：accepted
 - 日期：2026-10-12
 - 关联：PLG-017、ERR-001、STA-003、0084
 

@@ -1,6 +1,6 @@
 # 0154 值班：自己去看、自己接着看、到头就拆；猜的先放便签
 
-状态：proposed / implemented for review
+- 状态：accepted
 关联条款：PRO-004～PRO-006
 
 ## 背景

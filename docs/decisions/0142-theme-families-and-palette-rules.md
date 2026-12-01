@@ -1,6 +1,6 @@
 # 0142 · 主题按「配色 × 明暗」选择，内置配色遵守同一组感知规则
 
-- 状态：accepted / implemented for review
+- 状态：accepted
 - 日期：2026-11-06
 - 关联条款：WEBUI-001～WEBUI-007
 - 细化：0043 的纸面品牌 token；颜色仍然只在 `theme-catalog.json` 里声明。

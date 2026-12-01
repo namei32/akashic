@@ -1,6 +1,6 @@
 # 0128 · 缓存效率用量落可重建检查点，重启后只扫新增 Turn
 
-- 状态：accepted / implemented for review
+- 状态：accepted
 - 日期：2026-10-21
 - 关联：#1375（缓存效率由 models 按需计算）、#1378（分批读取历史）、0127；参考 DSH `session-projection-cache` 的检查点
 

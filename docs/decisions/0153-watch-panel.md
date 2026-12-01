@@ -1,6 +1,6 @@
 # 0153 值班面板：从已有记录现读，只认识来源和事件
 
-状态：proposed / implemented for review
+- 状态：accepted
 关联条款：PRO-005
 
 ## 背景

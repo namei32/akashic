@@ -1,6 +1,6 @@
 # 0130 · 插件声明设置字段，宿主统一渲染
 
-- 状态：proposed / implemented for review
+- 状态：accepted
 - 日期：2026-10-22
 - 关联：ADR 0129；PLG-014
 

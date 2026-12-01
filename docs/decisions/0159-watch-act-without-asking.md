@@ -1,6 +1,6 @@
 # 0159 值班：后台回合动手不设限，办成或卡住先交代
 
-状态：proposed / implemented for review
+- 状态：accepted
 
 ## 背景
 
