@@ -2,6 +2,7 @@
 
 - 状态：accepted
 - 日期：2026-08-01
+- 后续修订：[0122](0122-web-ingress-guard-plugin.md) 为远程 Web 入口引入可选认证与同源检查；单用户非多租户与无 per-channel ACL 边界不变
 - supersedes：本仓库旧安全扫描文档中将 channel、device、session 当作独立授权主体的提议性表述
 - 关联条款：SEC-001～SEC-010、OBJ-001～OBJ-003、STA-001～STA-003、ERR-001、SCH-001～SCH-002、PRO-002、CTRL-001～CTRL-002、TST-001～TST-006
 

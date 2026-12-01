@@ -1,6 +1,6 @@
 # 0151 · 值班：每件事要有着落，来源可以是一个脚本
 
-- 状态：proposed / implemented for review
+- 状态：accepted
 - 日期：2026-11-11
 - 关联条款：PRO-004、PRO-005、PRO-006
 - 补充：0149、0150

@@ -1,6 +1,6 @@
 # 0152 值班：话留到合适的时刻说，聊天里先回应
 
-状态：proposed / implemented for review
+- 状态：accepted
 关联条款：PRO-004～PRO-006
 
 ## 背景

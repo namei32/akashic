@@ -6,7 +6,7 @@
 - 日期：2026-08-31
 - 关联条款：CTX-007、MEM-001～MEM-011、PLG-001～PLG-014、SES-003～SES-005
 - supersedes：0030 的 Runtime-owned Markdown/PENDING 后台阶段；0041 的 Markdown 特权通道暂留结论
-- superseded by：无
+- 部分修订：[0096](0096-context-reminders-keep-their-first-position.md)（提醒保留首次位置）、[0116](0116-markdown-budget-pruning.md)（Markdown 超额预算剪枝）
 
 ## 背景
 

@@ -1,6 +1,6 @@
 # 0160 值班面板：一天是一张流水，嘱托和便签按结构排版
 
-状态：proposed / implemented for review
+- 状态：accepted
 细化：0153
 
 ## 背景

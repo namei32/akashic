@@ -1,6 +1,6 @@
 # 0092 Computer 观看与操作分开
 
-- 状态：proposed（维护者要求实现并提交 stacked PR，待代码评审）
+- 状态：superseded
 - 关联：PLG-017、WEBUI-008、0084、0088
 - 部分 superseded by [0123](0123-computer-is-one-browser.md)：画面同一时刻只给一个窗口并跟随其尺寸，不再保证多位观看者同时观看；接管与只读规则不变
 - superseded by [0132](0132-computer-human-input-wins.md)：不再接管，人一动手 Agent 的下一步就等人停手

@@ -1,6 +1,8 @@
 # hua-home 插件运行事实
 
-状态：当前取证规则；第 3 节只保留 2026-09-02 的历史记录。
+状态：线上实例取证原则保留；维护来源与运行归档已由后续决策更新。
+
+> **勘误（[0094](../decisions/0094-plugin-runtime-uses-installed-files.md)、[0167](../decisions/0167-plugins-ship-from-extra.md)、[0168](../decisions/0168-namei-owns-release-sources.md)）**：官方扩展仓库现为 `namei32/akashic-plugins`（extra），Feed 为 `namei32/akashic-feed`，下文 `akashic-fleet` 仅作历史快照参考；运行期直接读取已安装制品与 `plugin-stable.json` / `bundle.patch.toml`，不再生成 `plugin-archives/<root_ref>.json`。
 
 ## 1. 维护范围只认 fleet，运行事实只认 hua-home
 

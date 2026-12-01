@@ -1,6 +1,6 @@
 # 0147 · 外观依赖由静态检查守护
 
-- 状态：accepted / implemented for review
+- 状态：accepted
 - 日期：2026-11-09
 - 关联条款：WEBUI-007、PLG-001
 - 细化：[0143](0143-radius-joins-the-brand-contract.md)。0143 把其它插件的圆角留到“改到时再迁”，本决定一次迁完并加检查。

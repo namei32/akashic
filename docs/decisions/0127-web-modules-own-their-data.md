@@ -1,6 +1,6 @@
 # 0127 · Web 模块拥有自己的数据，页面挂载只读不取
 
-- 状态：accepted / implemented for review
+- 状态：accepted
 - 日期：2026-10-21
 - 关联：WEBUI-008、0051（Web UI 由普通插件模块组合）、0126；参考 DSH 插件级 store（`ui-settings-models` 的 `ModelsSettingsStore`、`ui-settings` 的 describe mirror）
 

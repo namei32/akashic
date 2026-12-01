@@ -1,6 +1,6 @@
 # 0165 值班：见闻和记忆分开，每天单独一轮整理记忆
 
-状态：proposed / implemented for review
+- 状态：accepted
 
 ## 背景
 

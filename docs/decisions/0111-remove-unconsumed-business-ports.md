@@ -1,6 +1,6 @@
 # 0111 删除没有消费者的业务端口
 
-状态：proposed / implemented for review
+- 状态：accepted
 关联：#1179；PLG、STA
 
 ## 决定

@@ -1,6 +1,6 @@
 # 插件组合的实现边界
 
-状态：#1179 边界②、③已实现并交付审查；未合并、未部署。
+状态：accepted（#1179 边界②、③已在 `#1298` 合入 `main`）。
 分层决定沿用 [0102](../decisions/0102-plugin-owned-services-and-public-contracts.md)，
 逐层证据与重大决定见 [审查入口](plugin-core-boundary23-review.md)。
 
@@ -28,9 +28,9 @@
 
 ## Core 的固定范围
 
-Core 声明恰好九个 key：`core.host_info`、`core.restart_gate.v1`、
+Core 声明恰好八个 key（[0155](../decisions/0155-composition-kernel-keeps-used-dispatch-only.md) 删除 `executor` 后）：`core.host_info`、`core.restart_gate.v1`、
 `core.runtime_catalog.v1`、`core.plugin_config.v1`、`core.plugin_updates`、
-`core.credentials`、`host.execution.v1`、`core.tasks`、`executor`。
+`core.credentials`、`host.execution.v1`、`core.tasks`。
 其中执行授权仍由内核持有；实际进程、文件与 Bridge 后端由 HostExecution 拥有。
 HTTP 只保留 `external_default` / `local_service` 传输策略与共享连接资源。
 

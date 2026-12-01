@@ -1,6 +1,6 @@
 # 0131 · 上下文构成按装配来源记账
 
-- 状态：proposed / implemented for review
+- 状态：accepted
 - 日期：2026-10-22
 - 关联：ADR 0128；WEBUI-008
 

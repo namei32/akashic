@@ -794,9 +794,9 @@ disable/uninstall，已选健康 source 的更新仍走既有受控 prepare/repl
 1. `PluginSkillLinker` 根据 active plugin generation 创建的软链接（已删除）。
 2. 手工创建的真实目录被旧 loader 读取（现已是正式的 workspace 本地来源）。
 
-**F-014（历史，已被 0091 与 0094 取代）：** 新 Skill 和 Drift skill 必须装进插件，由插件 source 持有正文。备份和迁移应记录插件 manifest/source，并在恢复后重建 workspace 软链接，不能把链接目标复制成 workspace 内的普通目录。
+**F-014（历史，已被 [0091（Skill 来源分层）](../decisions/0091-skill-sources-are-layered-providers.md) 与 0094 取代）：** 新 Skill 和 Drift skill 必须装进插件，由插件 source 持有正文。备份和迁移应记录插件 manifest/source，并在恢复后重建 workspace 软链接，不能把链接目标复制成 workspace 内的普通目录。
 
-**G-004A（历史，已被 0091 取代）：** 仓库仍有手工 skill 创建与加载路径。后续迁移需要先把现存真实目录封装成插件，再收窄 loader 和写入工具；直接删除目录会丢失尚未迁移的能力。
+**G-004A（历史，已被 [0091（Skill 来源分层）](../decisions/0091-skill-sources-are-layered-providers.md) 取代）：** 仓库仍有手工 skill 创建与加载路径。后续迁移需要先把现存真实目录封装成插件，再收窄 loader 和写入工具；直接删除目录会丢失尚未迁移的能力。
 
 ### 10.5 `memes/manifest.json`
 

@@ -1,8 +1,8 @@
 # 0121 · 对话工具区升级为按会话组织的工作台
 
-- 状态：proposed
+- 状态：accepted
 - 日期：2026-10-16
-- 关联：WEBUI-008、PLG-014、PLG-016、SES-009、SH-004、0051、0053、0070、0092、0111、0115、#1419
+- 关联：WEBUI-008、PLG-014、PLG-016、SES-009、SH-004、0051、0053、0070、[0092（Computer 控制）](0092-computer-viewing-and-control.md)、0111、0115、#1419
 - 设计：[conversation-workbench](../design/conversation-workbench.md)
 
 ## 背景
@@ -23,7 +23,7 @@
      - payload 由意图的领域 owner 定义。宿主不认识意图含义，也不按插件名分支。
    - **引用回输入框**：标签在点击处理函数里请求插入一段带来源说明的文本，请求必须带发起时的会话。
      宿主和聊天端各核对一次当前会话，不一致就拒绝。复用现有 `insertDraft`，不新增消息内容种类，不自动发送。
-2. **只有用户的点击可以打开工具区。** Agent 侧活动仍只亮徽标（延续 0092）。
+2. **只有用户的点击可以打开工具区。** Agent 侧活动仍只亮徽标（延续 [0092（Computer 控制）](0092-computer-viewing-and-control.md)）。
 3. **合同升级为 `conversation.tools.v2`**，补上可核对摘要的合同 JSON。v1 唯一的消费者是电脑，迁移时一并删除 v1。
 4. **事实由 owner 持有，标签由 owner 或独立插件提供。**
    - 命令记录和终端标签都归 `standard_tools`。只有一个消费者，按 0111 暂不发布跨插件合同。

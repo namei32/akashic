@@ -1,9 +1,9 @@
 # 0123 Computer 只剩一个浏览器，Agent 按标签操作
 
-- 状态：proposed（维护者要求精简 Computer 并提交 stacked PR，待代码评审）
+- 状态：accepted
 - 日期：2026-10-17
-- 关联：PLG-017、0084、0088、0092、0093
-- supersedes：0084 的“桌面与输入 driver”部分、0092 的“多位观看者”部分、0093 的“独立 headless 进程”部分
+- 关联：PLG-017、0084、0088、[0092（Computer 控制）](0092-computer-viewing-and-control.md)、0093
+- supersedes：0084 的“桌面与输入 driver”部分、[0092（Computer 控制）](0092-computer-viewing-and-control.md) 的“多位观看者”部分、0093 的“独立 headless 进程”部分
 
 ## 背景
 

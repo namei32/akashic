@@ -1,5 +1,11 @@
 # 0072 · 单张运行图与局部插件换代
 
+- 状态：accepted
+- 日期：2026-09-21
+- 关联条款：PLG-001～PLG-018、RUN-007、RUN-009、RUN-016、CTRL-003
+- supersedes：[0026](0026-plugin-rollout-is-owned-by-the-parent-turn.md)、[0036](0036-plugin-composition-keeps-promotion-owner.md)、[0038](0038-operator-trust-can-publish-offline-plugin-batches.md)、[0056](0056-plugin-update-crashes-return-to-stable.md) 的候选晋升/旧版回退协议，以及 [0071](0071-plugin-composition-and-whole-runtime-updates.md) 的整图换代部分
+- 后续勘误：[0094](0094-plugin-runtime-uses-installed-files.md) 取代下文运行输入的持久归档方式
+
 2026-10-06：[0094](0094-plugin-runtime-uses-installed-files.md) 取代下文运行输入的持久归档方式。
 单张运行图、局部换代和排空责任保留；旧 archive 仅作历史数据，不再是调用前提。
 

@@ -1,6 +1,6 @@
 # 0133 · Agent 的执行与网络等同宿主用户本人
 
-- 状态：proposed / implemented for review
+- 状态：accepted
 - 日期：2026-10-24
 - 关联：延续 [0032](0032-host-bridge-preserves-host-equivalent-execution.md) 的"等同 SSH 登录"；修订 [0014](0014-shell-uses-unified-execution.md) 中"不改变命令安全校验、网络限制"一句；与 [0017](0017-one-person-companion-security-boundary.md) 一致
 

@@ -1,6 +1,6 @@
 # 0112 Akasha 面板读取已校验的消费进度
 
-状态：proposed / implemented for review
+- 状态：accepted
 关联：#1179；MEM、STA、ERR
 
 ## 决定

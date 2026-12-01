@@ -1,6 +1,6 @@
 # 0139 · 部署失败回到原版本，外置插件坏掉不拖垮 Core
 
-- 状态：accepted / implemented for review
+- 状态：accepted
 - 日期：2026-10-30
 - 关联条款：RUN-004、MIG-001、PLG-013
 - 修订：[0074](0074-deployment-policy-belongs-to-operator.md) §5「不自动恢复旧 runtime/env」、[0091](0091-shell-self-deployment.md)「不能盲目回滚旧镜像」；在下面的条件内改为自动回到原版本。

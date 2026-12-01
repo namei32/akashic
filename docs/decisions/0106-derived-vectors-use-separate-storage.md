@@ -1,6 +1,6 @@
 # 0106 · 消息向量使用独立派生库
 
-- 状态：proposed / implemented for review
+- 状态：accepted
 - 日期：2026-10-11
 - 依据：#1179 D1'、P2f；用户授权自主决定并单独提交重大选择。
 

@@ -1,6 +1,6 @@
 # 0163 · 声明式设置进引导，并提供粘贴回调式授权
 
-- 状态：proposed / implemented for review
+- 状态：accepted
 - 日期：2026-11-20
 - 关联：ADR 0130
 

@@ -1,6 +1,6 @@
 # 0109 · Workspace 拥有插件选择
 
-- 状态：proposed / implemented for review
+- 状态：accepted
 - 日期：2026-10-11
 - 依据：#1179 P4、ADR-0108；用户授权自主决定并把重大选择单列 PR。
 

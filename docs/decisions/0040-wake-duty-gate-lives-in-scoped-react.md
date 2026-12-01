@@ -1,6 +1,6 @@
 # 0040 · Wake duty gate 属于 Wake scoped react
 
-- 状态：accepted
+- 状态：superseded
 - 日期：2026-08-23
 - 关联条款：RUN-003、RUN-007～RUN-009、OUT-001～OUT-003、PLG-014、PRO-001～PRO-002
 - supersedes：0039 中“全部 Wake 价值判断都位于 Turn port 外”的局部约束

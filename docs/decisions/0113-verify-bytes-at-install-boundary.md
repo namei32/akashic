@@ -1,6 +1,6 @@
 # 0113 字节完整性只在安装边界校验
 
-状态：proposed / implemented for review
+- 状态：accepted
 关联：#1179；PLG、MIG
 
 ## 决定

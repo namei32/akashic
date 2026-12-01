@@ -1,6 +1,6 @@
 # 0134 · 摘要按消息身份累计覆盖
 
-- 状态：accepted / implemented for review
+- 状态：accepted
 - 日期：2026-10-25
 - 关联：CTX-007、MEM-011、SES-005、Issue #1705
 - 部分 supersedes：0095 的连续日志前缀与只处理末尾增量；容量、工具配对与非破坏性合同不变。

@@ -3,7 +3,7 @@
 - 状态：accepted
 - 日期：2026-10-06
 - 关联：Issue #1039；PLG-002、PLG-003、PLG-010、PLG-013、STA-003
-- supersedes：0082 的运行输入归档方式、0091 Skill 来源记录的资源归档要求
+- supersedes：0082 的运行输入归档方式、[0091（Skill 来源分层）](0091-skill-sources-are-layered-providers.md) 的资源归档要求
 
 ## 背景与决定
 

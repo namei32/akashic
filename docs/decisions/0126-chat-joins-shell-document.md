@@ -2,7 +2,7 @@
 
 - 状态：accepted / implementing
 - 日期：2026-10-19
-- 关联：WEBUI-008、0051（Web UI 由普通插件模块组合）、0121（工作台标签）、`docs/design/web-ui-plugin-composition.md` §4.4 与 §13.3；参考 DSH `client-plugin-loading-model`
+- 关联：WEBUI-008、0051（Web UI 由普通插件模块组合）、[0121（工作台标签）](0121-conversation-workbench-tabs.md)、`docs/design/web-ui-plugin-composition.md` §4.4 与 §13.3；参考 DSH `client-plugin-loading-model`
 
 ## 背景
 

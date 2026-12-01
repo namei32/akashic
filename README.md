@@ -93,7 +93,7 @@ Akashic 把“核心闭环”和“功能扩展”拆开维护：
   - 看到 “WebUI 已就绪” 就表示完成。进程会一直运行，需要放到后台。
   - 登录链接用 `./start --login` 获取，交给用户。
 - **换端口**：
-  - Docker：在 `compose.yaml` 同目录创建 `.env`，写入 `AKASHIC_PORT=2237`。
+  - Docker：编辑 `compose.yaml` 同目录的 `.env`（若从源码构建请保留已有的 `AKASHIC_REVISION`），追加或修改 `AKASHIC_PORT=2237`。
   - 源码：运行 `./start --port 2237`。
 - **不要替用户做的事**：
   - 不要替用户填写 API Key 或密码，这两步留给用户在网页上完成。

@@ -64,7 +64,7 @@ Agent: browser.tabs.new()
   不把未知尺寸当作安全坐标。内部诊断截图不更新这条记录。
 - 第二个窗口连上后，selkies 断开前一个；前一个面板收到 `superseded`，
   提示“另一个窗口正在看这个浏览器”，不自动抢回。
-- 人工接管、暂停 Agent 的规则沿用 0092。人工键鼠经 selkies 送到屏幕最前的窗口；
+- 人工接管、暂停 Agent 的规则沿用 [0092（Computer 控制）](../decisions/0092-computer-viewing-and-control.md)（后由 [0132](../decisions/0132-computer-human-input-wins.md) 取代）。人工键鼠经 selkies 送到屏幕最前的窗口；
   网关旧的 `/input`（driver 基线用）把键鼠转为 CDP 输入，发到 `Screen.front` 对应的标签。
 - 接管期间切到另一个匿名浏览器的标签，接管改为持有那个实例，不被闲置回收。
 - reference service 用 Fetch 暂停文档响应（下载判定），还会拦截文件选择框；只有进行中的调用能处理。所以拦截只在

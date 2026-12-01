@@ -3,6 +3,7 @@
 - 状态：accepted
 - 日期：2026-09-28
 - 关联：ONB-001、PLG-003、PLG-014、PLG-016、0070、0072
+- 后续补充：[0149](0149-watch-replaces-wake.md) 移除 Wake；[0163](0163-plugin-settings-onboarding-authorize.md) 支持声明式设置接入引导；[0167](0167-plugins-ship-from-extra.md) 增加扩展包首装挑选步
 
 ## 背景与决定
 

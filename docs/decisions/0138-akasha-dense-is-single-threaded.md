@@ -1,6 +1,6 @@
 # 0138 · Akasha 的 dense 打分固定单线程 BLAS，学习检索不算模式补全
 
-- 状态：accepted / implemented for review
+- 状态：accepted
 - 日期：2026-10-29
 - 关联条款：MEM-009、MEM-013、ERR-001
 - 细化：0118 的屏障「在线轨迹 = 日志重放轨迹」扩展到跨机器、跨线程数。

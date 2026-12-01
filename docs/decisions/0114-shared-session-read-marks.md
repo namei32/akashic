@@ -1,6 +1,6 @@
 # 0114 · 会话已读水位改为服务端共享
 
-- 状态：proposed / implemented for review
+- 状态：accepted
 - 日期：2026-10-11
 - 修订：#1184 的未读状态（"本浏览器记录 head_seq，不引入服务端状态"）。
 - 先例：同一 owner 中的 `navigation:pins`（WEBUI-009）。

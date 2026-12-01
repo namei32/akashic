@@ -14,10 +14,10 @@ SHA；指定时只接受远端可达的 40 位 SHA。安装器展示 current/tar
 允许无人值守。
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/kachofugetsu09/akashic-agent/main/scripts/install-akashic.sh \
+curl -fsSL https://raw.githubusercontent.com/namei32/akashic/main/scripts/install-akashic.sh \
   | sh -s -- --yes
 
-curl -fsSL https://raw.githubusercontent.com/kachofugetsu09/akashic-agent/main/scripts/install-akashic.sh \
+curl -fsSL https://raw.githubusercontent.com/namei32/akashic/main/scripts/install-akashic.sh \
   | sh -s -- --commit <40-character-sha> --yes
 ```
 

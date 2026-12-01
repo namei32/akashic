@@ -1,6 +1,6 @@
 # 0155 · 组合内核只保留有消费者的派发方式
 
-- 状态：accepted / implemented for review
+- 状态：accepted
 - 日期：2026-11-14
 - 修订：[0036](0036-plugin-composition-keeps-promotion-owner.md) 的事件与同步并发条目、[0042](0042-plugin-diagnostics-preserve-domain-owners.md) 中对 `ObserveEventKey` 的引用
 

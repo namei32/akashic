@@ -1,6 +1,6 @@
 # 0145 · 消息出处只判定一次，自动来源共用中心循环
 
-- 状态：accepted / implemented for review
+- 状态：accepted
 - 日期：2026-11-06
 - 关联条款：RUN-001～RUN-003、PLG-003、PLG-006、MEM-009、MEM-011、SES-005、TST-001
 - supersedes：无；延续 [0039](0039-react-core-atoms-keep-sources-unprivileged.md) 中“来源保持非特权”的方向

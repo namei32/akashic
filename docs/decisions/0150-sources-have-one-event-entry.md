@@ -1,6 +1,6 @@
 # 0150 · 来源只有一个事件入口，删除 EventMail
 
-- 状态：proposed / implemented for review
+- 状态：accepted
 - 日期：2026-11-11
 - 关联条款：PRO-004
 - supersedes：0048

@@ -1,6 +1,6 @@
 # 0161 值班：后台回合的足迹自动带进下一轮，看不明白可以问
 
-状态：proposed / implemented for review
+- 状态：accepted
 
 ## 背景
 

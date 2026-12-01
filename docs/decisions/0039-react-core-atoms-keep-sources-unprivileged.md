@@ -4,7 +4,7 @@
 - 日期：2026-08-22
 - 关联条款：RUN-001～RUN-003、RUN-007～RUN-009、OUT-001～OUT-004、PLG-003、PLG-006、PLG-014、SCH-001～SCH-003、PRO-001、CTRL-003、SEC-005、SEC-007、TST-001～TST-006
 - supersedes：无
-- superseded by：0040（只修订 Wake duty gate 的放置）、0050（只修订模型冻结 owner）
+- superseded by：0040（Wake duty gate，后随 [0149](0149-watch-replaces-wake.md) 退役）、0050（模型冻结 owner）、[0102](0102-plugin-owned-services-and-public-contracts.md) 与 [0105](0105-ledger-owns-business-storage.md)（React/Reply/Ledger 迁为普通插件，来源非特权原则保留）
 
 ## 背景
 

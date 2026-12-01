@@ -1,6 +1,6 @@
 # 0121 · 中断的插件安装按磁盘结算
 
-- 状态：proposed / implemented for review
+- 状态：accepted
 - 日期：2026-10-15
 - 关联：PLG-013、ADR-0094、ADR-0109；修订[状态地图 10.2.2](../design/persistence-state-map.md#1022-单图安装与停止期指定回退)
 

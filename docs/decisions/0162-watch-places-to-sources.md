@@ -1,6 +1,6 @@
 # 0162 值班：反复去的地方接成来源，搁久的猜测当天了结
 
-状态：proposed / implemented for review
+- 状态：accepted
 
 ## 背景
 

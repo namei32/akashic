@@ -233,8 +233,7 @@ Core 先升级自己拥有的账本结构；在内置业务 step 与组合发布
 
 预检失败：现有服务不停止。修正清单、缺失输入或兼容问题后重跑 `install`。
 
-停止期失败：服务保持停止，错误给出 `activation/deploy-*.json` 路径。先看其 `phase`、`detail` 和
-`publication`。工具不自动切回旧 image，也不声称业务数据或外部效果回滚。
+停止期失败：按 [0139](../decisions/0139-deploy-falls-back-instead-of-staying-down.md) 在新版本启动或就绪检查失败时优先自动回退到原运行版本，并在 `activation/deploy-*.json` 记录 `phase`、`detail` 与回退结果；若原版本恢复也失败则保持停止等待人工处理。代码回退不代表已写入业务数据或外部效果回滚。
 
 若有完整 `publication`，而错误发生在单元安装、启动或 readiness：修复环境后只重试启动验收：
 

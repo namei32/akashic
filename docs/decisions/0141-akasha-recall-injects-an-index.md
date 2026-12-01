@@ -1,6 +1,6 @@
 # 0141 · Akasha 自动召回只注入索引，原文用 fetch_messages 按需读取
 
-- 状态：accepted / implemented for review
+- 状态：accepted
 - 日期：2026-11-05
 - 关联条款：MEM-009、MEM-013
 - 细化：0052 的「Akasha 召回进入末尾的临时提醒」。

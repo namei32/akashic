@@ -1,6 +1,6 @@
 # 0146 · 移除漫游（Drift），主动联系只剩 Content 与 Alert
 
-- 状态：accepted / implemented for review
+- 状态：accepted
 - 日期：2026-11-07
 - 关联条款：PRO-002、PLG-006、TST-001
 - 修订：[0145](0145-message-provenance-is-decided-once.md) 之后 Wake 的职责只剩 `content` 与 `alert`

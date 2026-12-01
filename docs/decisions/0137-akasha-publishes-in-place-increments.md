@@ -1,6 +1,6 @@
 # 0137 · Akasha 检查点原地增量发布，随时钟变化的派生列不入库
 
-- 状态：accepted / implemented for review
+- 状态：accepted
 - 日期：2026-10-29
 - 关联条款：MEM-009、MEM-013、ERR-001
 - 细化：0118 的「按批发布 `(S(k), consumption[:k])`」不变，本记录只改变一次发布怎样写进磁盘。

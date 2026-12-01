@@ -6,7 +6,7 @@
 - 关联决策：[0008](../decisions/0008-plugin-runtime-publishes-only-committed-snapshots.md)、[0024](../decisions/0024-plugin-self-validation-uses-stable-and-latest.md)
 - 关联条款：PLG-003、PLG-006、PLG-012、PLG-013
 - 上位设计：[插件递归自验证运行时设计](recursive-plugin-self-validation.md)
-- 状态合同：[持久化状态地图 10.2.1](persistence-state-map.md#1021-0024-stablelatest-实现)
+- 状态合同：[持久化状态地图 10.2.1](persistence-state-map.md#1021-0024-stablelatest-实现历史)
 
 ## 1. 结论
 

@@ -1,6 +1,6 @@
 # 0143 · 圆角进入品牌合同：五级刻度与同心规则
 
-- 状态：accepted / implemented for review
+- 状态：accepted
 - 日期：2026-11-06
 - 关联条款：WEBUI-007
 - 细化：0043 的品牌 token 合同；改写[纸张品牌系统](../design/akashic-paper-brand-system.md)中「圆角留在组件 CSS」的约定。
