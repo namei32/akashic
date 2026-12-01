@@ -43,7 +43,7 @@
 | 任务范围 | 继续读取 |
 |---|---|
 | Prompt、上下文、会话、历史 | 第 7 节 |
-| MEMORY、SELF、PENDING、Memory2 | 第 8 节 |
+| MEMORY、SELF、Akasha 显式记忆 | 第 8 节 |
 | Message、Turn、来源和出站 | 第 9 节 |
 | 插件加载、热重载、generation | 第 10 节 |
 | Workspace、文件、Shell、迁移 | 第 11 节 |
@@ -379,8 +379,8 @@ prompt history 重放一次，当前请求复用该位置；同一 Input 后续�
 Core 在每一次 session 业务 provider 请求前，必须在 system prompt、长期记忆、检索块、
 `persistent history`、当前 prompt history、动态工具 schema、多模态预算和协议开销
 已经组装后，估算这一次完整实际输入。软水位是当前模型 `context_window` 的
-`floor(context_window * 0.74)`；硬输入边界是该请求的
-`context_window - max_output_tokens`。`max_output_tokens = 0` 时不额外预留。旧
+`floor(context_window * 0.74)`；硬输入边界为 `context_window - output_reserve`，其中
+`output_reserve` 取 `min(max_output_tokens 或 16384, 16384, floor(context_window / 4))`（见 [0095](decisions/0095-context-compaction-uses-settled-batches.md) 第 8 条，不再整段扣除模型最大输出）。旧
 `memory_window`、`effective_context_percent` 和 runtime 级 compaction percent 不再
 拥有上下文语义。
 
@@ -671,7 +671,7 @@ Codex、OpenCode 等 Provider 插件的权威目录优先提供模型能力；�
 
 ### RUN-013 正式容器通过 Host Bridge 保留宿主执行能力
 
-原生开发运行继续使用本地执行后端。正式容器运行只能注册与 Core 同版本的 Python Host Bridge 后端；启动时必须确认 Bridge 就绪、同版本和 boot ownership，失败不得进入 readiness；运行期身份或 ownership 错误仍明确失败。运行期暂时传输失败只降级宿主执行能力，保留 Core 与聊天连接并继续探测，客户端可见降级与恢复；不得静默回退到容器内执行。恢复传输不得重放可能已生效的操作，也不得重建已过期的 manager 后继续使用旧执行句柄。主 Turn、programmatic Turn、subagent 与 Drift 的 Agent-facing Shell、File 和 Process 工具默认以 Bridge 宿主用户身份工作，能力边界等同该用户通过 SSH 登录后可执行的操作；Core control plane、SessionDB、插件 generation、MCP/managed service、Supervisor 和 restart 事务仍由 Core 容器拥有。
+原生开发运行继续使用本地执行后端。正式容器运行只能注册与 Core 同版本的 Python Host Bridge 后端；启动时必须确认 Bridge 就绪、同版本和 boot ownership，失败不得进入 readiness；运行期身份或 ownership 错误仍明确失败。运行期暂时传输失败只降级宿主执行能力，保留 Core 与聊天连接并继续探测，客户端可见降级与恢复；不得静默回退到容器内执行。恢复传输不得重放可能已生效的操作，也不得重建已过期的 manager 后继续使用旧执行句柄。主 Turn、programmatic Turn、subagent 与值班后台回合的 Agent-facing Shell、File 和 Process 工具默认以 Bridge 宿主用户身份工作，能力边界等同该用户通过 SSH 登录后可执行的操作；Core control plane、SessionDB、插件 generation、MCP/managed service、Supervisor 和 restart 事务仍由 Core 容器拥有。
 
 ### RUN-014 运行镜像拥有不可变且可诊断的身份
 
@@ -707,15 +707,19 @@ Controller 强 stop 自己持有的全部 Workload lease，但保留 plugin-data
 
 ### ONB-001 普通插件组合首次配置
 
-首次配置由普通、可卸载的 onboarding 插件组合。业务插件拥有开关、字段、校验和独立设置入口；Core 只提供真实依赖事实与插件自身配置应用端口。步骤按拓扑层级、去重直接依赖数、插件名、步骤名稳定排序；模型和渠道是可注册分组，不是排序权重。内置顺序为模型、渠道、Akasha、Wake；Wake 包含现有主动联系功能，不另立 proactive 插件。
+首次配置由普通、可卸载的 onboarding 插件组合。业务插件拥有开关、字段、校验和独立设置入口；Core 只提供真实依赖事实与插件自身配置应用端口。步骤按拓扑层级、去重直接依赖数、插件名、步骤名稳定排序；模型和渠道是可注册分组，不是排序权重。引导步骤涵盖连接模型、按需选择待安装官方扩展包（[0167](decisions/0167-plugins-ship-from-extra.md)）、渠道及声明式插件设置（[0163](decisions/0163-plugin-settings-onboarding-authorize.md)）；值班（Watch）取代原 Wake 提供主动联系（[0149](decisions/0149-watch-replaces-wake.md)）。
 
 模型连接保留 Codex、OpenCode 与兼容 API 的渐进入口。API 先检测 Provider 目录，再选默认模型；目录不可用时允许明确确认的手动模型。向量模型可以在同一设置页添加和验证。已知能力复用已有目录，未知能力不猜测。
 
-可选功能必须明确开启或关闭，没有跳过决定。前置关闭或缺失时下游只展示原因和下一步，不落盘为用户关闭；前置恢复后按原选择重新计算状态。新安装未决定与旧安装默认分开处理，关闭和卸载不删除已有数据。卸载 Wake 只移除自己的步骤；卸载 onboarding 后独立设置和已配置业务仍可用。
+可选功能必须明确开启或关闭，没有跳过决定。前置关闭或缺失时下游只展示原因和下一步，不落盘为用户关闭；前置恢复后按原选择重新计算状态。新安装未决定与旧安装默认分开处理，关闭和卸载不删除已有数据。卸载任一可选插件只移除其自身引导步骤；卸载 onboarding 后独立设置和已配置业务仍可用。
 
 无配置时 Supervisor 创建最小 Core 配置并继续存活。业务插件仍由安装组合明确选择，Core 不自动安装它们。首次 Web 弹窗可关闭，但关闭不是配置完成；回到初始配置可继续。已保存的决定不重复询问。合法配置提交后页面必须区分受理、生效和失败，恢复同一路由，不要求用户改端口或重启浏览器。
 
 `2236` 是唯一 Web 监听和唯一用户可见入口。模型设置、Chat、知识与运行及 Dashboard 使用同源路径；不得再启动 `6321`、`6322`，也不得依据浏览器端口判断页面类型。Gateway 未启动、正在换代或异常退出时，Supervisor 拥有的 `2236` 壳层继续存活并显示真实状态；启动脚本不得因 Gateway 尚未 ready 而杀死仍在 onboarding 的 Supervisor。
+
+### ONB-002 产品启动准备与发行采用
+
+产品启动入口在启动 Core 前准备运行依赖、Web 静态资源与插件发行输入，首次启动与后续重启共用同一命令。首次安装按 [0167](decisions/0167-plugins-ship-from-extra.md) 完成核心准备与扩展包挑选（无交互环境或显式 `--yes` 时先装核心并留待网页引导选择，`--profile full` 一次装全）；后续部署准备将当前发行版拥有的内置代码与已保存的外置选择组合。已移出发行版的内置代码停止加载；仅从默认预设移除某项不等于退役已装插件。既有配置、启停/卸载选择与业务状态保持不变。内置与外置只是同一普通插件生命周期的来源属性。启动准备在终端报告进度，拉起宿主并在 Web 外壳与插件网关就绪后提供访问入口；失败时输出日志路径退出，重跑同一命令可幂等重试。选择新产品发行版即授权采用其内置预设并执行必需的 Core/内置 Yoyo 迁移（在完整选择提交和运行时激活前完成）；外置插件迁移归各自插件负责，历史归档与持久业务数据保留。来源采用与失败边界见 [0082](decisions/0082-distribution-owned-plugin-composition.md)、[0167](decisions/0167-plugins-ship-from-extra.md) 与 [0168](decisions/0168-namei-owns-release-sources.md)。
 
 ### OUT-001 Message 先提交，Turn 与送达分别投影
 
@@ -988,9 +992,9 @@ add、cancel 和 reschedule 先构造 candidate，持久化成功后才替换内
 
 sensor、session、context 和 store 故障不得伪装成“无事件”。decision、dedupe、presence 和成功状态只在真实送达后提交；合法 skip 带 reason，内部错误可观察。
 
-### PRO-002 主动与 Wake 状态必须连续恢复
+### PRO-002 主动流程与值班状态必须连续恢复
 
-`proactive.db` 与 `wake_proactive.db` 中影响 delivery dedupe、cooldown、pending ack、reservoir consumption、hazard timer、cursor、journal 和下一轮选择的内容属于运行连续性。启用对应功能时，备份和恢复必须保留这些状态；日志表与连续性表可以制定不同 retention，但不得把整库按诊断日志清空。
+启用值班（Watch）与相关主动来源时，工作区 `watch/` 下的来源游标、状态快照、嘱托、待看列表及影响去重与下一轮判断的持久记录属于运行连续性，备份和恢复必须保留（见 [0149](decisions/0149-watch-replaces-wake.md)、[0150](decisions/0150-sources-have-one-event-entry.md)）。原 Wake / EventMail 退役后遗留的 `proactive.db` 与 `wake_proactive.db` 在获得明确数据清理授权前保留原文件，不得按诊断日志自动清空。
 
 ### PRO-003 主动判断用最近对话保持连续性而不预设重复惩罚
 
@@ -1091,7 +1095,7 @@ Session 无论是否可学习，都正常持久化 Input、Control、工具调�
 
 ## 14. Companion 安全与容量边界
 
-本节固化单一服务对象模型下仍然成立的安全、容量和失败语义。Telegram、Web Chat、Android Shell、设备和 session 都是同一位用户与同一个 Agent 的渠道；它们不是租户、权限或数据隔离边界。所有已经进入渠道的消息都按服务对象本人处理。本节不引入认证、Origin、per-channel ACL 或 per-device session isolation。
+本节固化单一服务对象模型下仍然成立的安全、容量和失败语义。Telegram、Web Chat、Android Shell、设备和 session 都是同一位用户与同一个 Agent 的渠道；它们不是租户、权限或数据隔离边界。所有已经进入渠道的消息都按服务对象本人处理。Web 入口默认通过可选守卫插件启用登录密码与同源（Origin/Host）检查，本机 Unix socket 进程调用保持可信（见 [0122](decisions/0122-web-ingress-guard-plugin.md)）；本节不引入多租户隔离、per-channel ACL 或 per-device session isolation。
 
 旧 Mobile 的 QR pairing、设备授权和实时协议已按 [0076](decisions/0076-android-shell-retires-legacy-mobile-stack.md) 退役。Shell 通过 Web 页面和通知接口消费同一用户的消息；这不建立渠道或租户 ACL。
 
@@ -1107,9 +1111,9 @@ Session 无论是否可学习，都正常持久化 Input、Control、工具调�
 
 Peer 配置、路由、工具、Prompt 注入、任务和协议从生产能力面移除。遗留配置在边界返回明确的 unsupported/unknown capability，不得静默启用或转为空配置。全局记忆仍服务同一位用户，不按渠道拆分。
 
-### SEC-004 MCP 外部记录隔离与衰减
+### SEC-004 外部来源单条异常隔离
 
-单条 MCP 记录的 schema、时间和分数校验失败时进入可查询 quarantine；同批合法记录和后续 tick 继续。material candidate window 固定为 100；旧 reservoir 只贡献衰减后的聚合 wake mass，不自动成为本轮素材。记录满足最小驻留期且低于 decay floor 后，只有在 ack/cursor 提交成功的可恢复事务中才允许物理删除；事务失败不得前移 cursor 或提前删除。
+外部事件源或 MCP 记录的单条 schema、字段校验失败时必须记录可观察错误并隔离该条，不得阻断同批其他合法事件或后续轮询；提交或消费失败时不得提前推进来源游标。原 EventMail 衰减池与 wake mass 机制已随 [0149](decisions/0149-watch-replaces-wake.md)、[0150](decisions/0150-sources-have-one-event-entry.md) 退役，现行事件接纳与留存按 PRO-004～PRO-006 执行。
 
 ### SEC-005 调度数量边界
 
@@ -1145,7 +1149,3 @@ Fitbit 等外部 provider 的 `efficiency` 只以有限数值进入展示；非�
 6. 实现完成后从 `NOW.md` 删除对应事项。
 
 证据不足的步骤沿用现有条款，不能用实现代码反向推导“需求原本就是这样”。
-
-### ONB-002 Product startup preparation
-
-The product entry prepares dependencies, Web assets and the default plugin distribution before starting Core. The same command handles first and later starts. Default profile installation is first-install-only; subsequent deployment preparation composes the current distribution-owned code with exact preserved external selections. Removed distribution code stops loading; removal from the default profile alone does not retire an existing plugin. Existing config, disabled/uninstalled choices and business state are preserved. New defaults get an initial choice, and distribution-plugin removal retains an explicit disabled choice. Built-in and external are source attributes of the same ordinary plugin lifecycle. Product preparation reports progress in the terminal, starts Supervisor, and opens the browser only after the Web shell and plugin gateway are ready. Failures exit with a log path; rerunning the same command retries preparation. Supervisor is the only HTTP owner. The standalone Compose starts without model credentials and runs tools inside the container; Host Bridge remains an explicit deployment choice. Selecting a new product distribution authorizes its built-in preset and required Core/built-in Yoyo migrations. These migrations finish before the complete selection commit and runtime activation; external plugin migrations remain their own responsibility; old archives and data remain. Source adoption and failure boundaries are specified in decision 0082.

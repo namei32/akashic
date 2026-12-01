@@ -15,7 +15,7 @@
 | 定时或延时 | `TIMERS` | `timer/contract.py`（extra 仓库） | `scheduler/plugin.py`（extra 仓库） |
 | 执行 shell 命令、读写文件 | `PROCESSES`、`FILES`，不要自己 `subprocess` | `host_execution/contract.py` | `shell/shell.py` |
 | 主动给用户发消息 | 优先用已有 `message_push` 工具；实现发送者或送达流程时分别核对 `DELIVERY_SENDERS`、`DELIVERY_GUARDED_START` | `delivery/contract.py` | `message_push/plugin.py`、`message_push/boundary.py`（extra 仓库） |
-| 插件自己的配置和数据 | `ctx.config`（固定输入，空时为 `{}`），`ctx.data_root`（持久目录） | `agent/plugin_composition/context.py` | `akasha/plugin.py` |
+| 插件自己的配置和数据 | `ctx.config`（固定输入，空时为 `{}`），`ctx.data_root`（持久目录） | `agent/plugin_composition/context.py` | `akasha/plugin.py`（extra 仓库） |
 
 ## 依赖与生命周期
 

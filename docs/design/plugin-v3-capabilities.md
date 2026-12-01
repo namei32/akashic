@@ -1,8 +1,8 @@
 # 插件 V3 能力手册
 
-本文记录当前插件 V3 的公开能力和最短用法。代码真源是
-`agent/plugin_composition/__init__.py`、`agent/plugins/composable.py` 以及各能力模块；未从公开包
-导出的 Core 对象不属于插件 API。
+本文记录插件 V3 的核心装配合同与最短用法。公开导入白名单以 `scripts/plugin_boundary.py::PLUGIN_ALLOWED_MODULES` 为准，实时能力表可运行 `python scripts/plugin_boundary.py catalog` 查询，常用扩展点速查见 [`skills/develop-akashic-plugin/references/extension-points.md`](../../skills/develop-akashic-plugin/references/extension-points.md)。
+
+> **架构演进勘误（[0094](../decisions/0094-plugin-runtime-uses-installed-files.md)、[0102](../decisions/0102-plugin-owned-services-and-public-contracts.md)、[0105](../decisions/0105-ledger-owns-business-storage.md)、[0146](../decisions/0146-drift-is-retired.md)、[0149](../decisions/0149-watch-replaces-wake.md)、[0150](../decisions/0150-sources-have-one-event-entry.md)、[0155](../decisions/0155-composition-kernel-keeps-used-dispatch-only.md)、[0167](../decisions/0167-plugins-ship-from-extra.md)）**：业务公共合同已由 `agent.plugin_composition.*` / `agent.plugin_contracts.*` 迁入各提供方 `plugins.<name>.contract`（如 `plugins.ledger.contract`、`plugins.tools.contract`、`plugins.ui.contract`、`plugins.host_execution.contract`）；运行期不再使用 `archive`；Drift、Wake、EventMail、`standard_tools` 及 `executor` 已移除；非核心业务插件已迁至 `namei32/akashic-plugins`（extra 仓库）。下文早期段落中的旧模块名仅保留历史上下文。
 
 ## 1. 最小插件
 

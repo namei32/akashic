@@ -63,7 +63,7 @@ full business payload + dynamic tools
 
 ## 5. 仍需阅读的权威入口
 
-- 当前产品条款：[CTX-007](../projectneed.md#ctx-007-session-compaction-ledger-按完整-payload-和真实模型容量触发)、[MEM-011](../projectneed.md#mem-011-历史投影按不可拆分逻辑单元和-token-tail-保留)。
+- 当前产品条款：[CTX-007](../projectneed.md#ctx-007-session-compaction-ledger-按完整-payload-和真实模型容量触发)、[MEM-011](../projectneed.md#mem-011-历史投影按完整-turn-和-token-tail-保留)。
 - 当前决策：[0030](../decisions/0030-session-context-compaction-ledger.md)。
 - 当前实现设计：[Session Context Compaction Ledger](session-context-compaction-ledger.md)。
 - 旧 query-local 推理历史：[0012](../decisions/0012-query-local-compaction-is-a-persisted-projection.md)。

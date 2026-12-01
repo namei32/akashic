@@ -56,7 +56,7 @@ docker compose exec akashic python main.py pkg upgrade         # 全部升级
 
 默认端口是 2236。被其他程序占用时：
 
-- **Docker**：在 `compose.yaml` 同目录创建 `.env` 文件，写入 `AKASHIC_PORT=2237`，然后重新启动。
+- **Docker**：编辑 `compose.yaml` 同目录的 `.env` 文件（若已存在 `AKASHIC_REVISION` 等配置请保留），追加或修改 `AKASHIC_PORT=2237`，然后重新启动。
 - **不用 Docker**：运行 `./start --port 2237`。
 
 ## 登录
@@ -69,7 +69,7 @@ docker compose exec akashic python main.py pkg upgrade         # 全部升级
   docker compose exec akashic python main.py web-login  # Docker（在 akashic 目录里）
   ```
 - **记住设备**：默认 90 天内免登录。在别人的电脑上登录时，请取消勾选“记住这台设备”。
-- **忘记密码**：用上面的一次性登录链接进入即可。Docker 也可以运行 `docker compose exec akashic python main.py web-passwd`，密码会重置为临时密码，所有设备都会退出登录。还可以在 Telegram 或 QQ 里让 Akashic 帮你重置。
+- **忘记密码**：用上面的一次性登录链接进入即可。Docker 也可以运行 `docker compose exec akashic python main.py web-passwd`，密码会重置为临时密码，所有设备都会退出登录。还可以在已接入的 Telegram 等外部渠道里让 Akashic 帮你重置。
 
 SDK、CLI 等程序调用走本机 unix socket，不经过登录门。
 

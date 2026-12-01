@@ -38,6 +38,10 @@
   - 说明安装、更新时机、局部换代、卸载排空和结果核对；由内置 `plugin_update` 插件注册，与外部 Skill 使用同一资产链。
   - 文件：[`plugins/plugin_update/skills/plugin-system/SKILL.md`](../plugins/plugin_update/skills/plugin-system/SKILL.md)
 
+- `deploy-akashic`
+  - 用户明确授权合并 PR 并更新当前 Docker 实例时，通过 Shell 核验并提交宿主部署任务；由内置 `skills` 插件发布。
+  - 文件：[`plugins/skills/skills/deploy-akashic/SKILL.md`](../plugins/skills/skills/deploy-akashic/SKILL.md)
+
 - `weather`
   - 通过 wttr.in / Open-Meteo 查询天气与预报。
   - 文件：`skills/weather/SKILL.md`

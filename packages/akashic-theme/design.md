@@ -1,6 +1,6 @@
 # Akashic 前端设计合同（design.md）
 
-本文件是所有前端工作的唯一设计入口：修改 `frontend/**/src`、插件 web UI（`frontend/plugins/`）或 `plugins/*/web_module.*` 前必读。它规定可观察的几何、token 和反模式；品牌理由与迁移历史见 [0043](../docs/decisions/0043-paper-brand-tokens-replace-material-visual-semantics.md) 与[纸张品牌系统](../docs/design/akashic-paper-brand-system.md)，窄屏行为细节见[共享 Web 窄屏阅读设计](../docs/design/web-narrow-reading.md)。规则冲突时以本文件的几何合同为准，以决策记录的理由为准。
+本文件是所有前端工作的唯一设计入口：修改 `frontend/**/src`、插件 web UI（`frontend/plugins/`）或 `plugins/*/web_module.*` 前必读。它规定可观察的几何、token 和反模式；品牌理由与迁移历史见 [0043](../../docs/decisions/0043-paper-brand-tokens-replace-material-visual-semantics.md) 与[纸张品牌系统](../../docs/design/akashic-paper-brand-system.md)，窄屏行为细节见[共享 Web 窄屏阅读设计](../../docs/design/web-narrow-reading.md)。规则冲突时以本文件的几何合同为准，以决策记录的理由为准。
 
 写法约定：每条规则必须可以观察或测量（"输入文字左缘 == 消息正文左缘"），不写主观词（"干净""高级感"）。评审中重复出现的视觉纠正，落成这里的一条规则、一个 token 或一个脚本检查，而不是逐处手调。
 
@@ -16,7 +16,7 @@ Akashic 的设计语言由六条轴组成：纸面、墨色、规则线、字体
 
 ### 1.1 信息拓扑与密度
 
-先定信息放在哪一层，再谈间距。依据、测量脚本和阈值见[信息密度判定](../docs/design/information-density.md)。
+先定信息放在哪一层，再谈间距。依据、测量脚本和阈值见[信息密度判定](../../docs/design/information-density.md)。
 
 - 每条信息标三个属性：频率（每次看 / 有时 / 很少）、状态（常态 / 异常）、范围（本段 / 本轮 / 本会话 / 账号）。每次看的常驻；有时看的一步可达（折叠行、菜单、悬停工具栏）；很少看的进二级页面或设置。
 - 常态不写字：成功、未开启、默认值不常驻；异常冒泡到上一层的摘要或标题行，恢复后退回。
@@ -64,7 +64,7 @@ Akashic 的设计语言由六条轴组成：纸面、墨色、规则线、字体
 
 ### 2.1 形状合同
 
-圆角只取五级刻度，按元素尺寸和角色查表，不写裸 px（[0143](../docs/decisions/0143-radius-joins-the-brand-contract.md)）：
+圆角只取五级刻度，按元素尺寸和角色查表，不写裸 px（[0143](../../docs/decisions/0143-radius-joins-the-brand-contract.md)）：
 
 | 刻度 | 值 | 角色 |
 |---|---|---|
@@ -83,7 +83,7 @@ Akashic 的设计语言由六条轴组成：纸面、墨色、规则线、字体
 
 ### 2.2 外观依赖合同
 
-插件和宿主的外观只通过公开 token 相连。`npm run check:css-tokens`（`scripts/check_css_tokens.mjs`）检查入库的源码 CSS，CI 同样会跑；它按目录判断 owner，不认识任何具体插件（[0147](../docs/decisions/0147-appearance-dependencies-are-machine-checked.md)）。
+插件和宿主的外观只通过公开 token 相连。`npm run check:css-tokens`（`scripts/check_css_tokens.mjs`）检查入库的源码 CSS，CI 同样会跑；它按目录判断 owner，不认识任何具体插件（[0147](../../docs/decisions/0147-appearance-dependencies-are-machine-checked.md)）。
 
 - 依赖方向：变量只能解析到自己或宿主。插件之间不共享私有变量，宿主不依赖任何插件。
 - 命名空间：`--ak-*`、`--md-*`、`--chat-*` 归宿主。插件的私有变量用自己的前缀。
@@ -96,7 +96,7 @@ Akashic 的设计语言由六条轴组成：纸面、墨色、规则线、字体
 
 ### 2.3 动效合同
 
-120Hz 屏每帧只有 8.3ms。主线程上的动画只要遇到一次 React 提交、样式重算或垃圾回收就会停帧，表现为卡顿或一下跳过一大段。所以动画只能落在合成线程能独立播放的属性上（[0166](../docs/decisions/0166-motion-runs-on-the-compositor.md)）。`npm run check:motion`（`scripts/check_motion.mjs`）检查入库的 CSS 过渡与关键帧、脚本里的 `style.transition` 和 `element.animate()`，CI 同样会跑。
+120Hz 屏每帧只有 8.3ms。主线程上的动画只要遇到一次 React 提交、样式重算或垃圾回收就会停帧，表现为卡顿或一下跳过一大段。所以动画只能落在合成线程能独立播放的属性上（[0166](../../docs/decisions/0166-motion-runs-on-the-compositor.md)）。`npm run check:motion`（`scripts/check_motion.mjs`）检查入库的 CSS 过渡与关键帧、脚本里的 `style.transition` 和 `element.animate()`，CI 同样会跑。
 
 - 允许做动画的属性：`transform`、`translate`、`scale`、`rotate`、`opacity`。颜色类属性（`color`、`background-color`、各种 `*-color`、`fill`、`stroke`）只重绘、面积小，允许保留。`display`、`visibility` 的离散切换允许保留。
 - 不允许做动画的属性：
