@@ -49,7 +49,7 @@ class Config(BaseModel):
     retrieval_model: str | None = None
     strategy: Literal["current", "classic"] = "classic"
     retrieval: RetrievalConfig = Field(default_factory=RetrievalConfig)
-    hyde_enabled: bool = True
+    hyde_enabled: bool = False
     hyde_timeout: float = Field(default=3, gt=0, le=60)
     checkpoint_learning: bool = False
     checkpoint_batch_turns: int = Field(default=20, ge=1, le=80)

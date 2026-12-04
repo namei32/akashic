@@ -31,7 +31,7 @@ class Runtime:
                  *, sources: tuple[str, ...], model_id: str | None = None, max_chars: int = 6000,
                  auto_learn: bool = False, mode: str = "staging",
                  strategy: str = "classic", retrieval: RetrievalConfig | None = None,
-                 retrieval_model: str | None = None, hyde_enabled: bool = True, hyde_timeout: float = 3,
+                 retrieval_model: str | None = None, hyde_enabled: bool = False, hyde_timeout: float = 3,
                  checkpoint_learning: bool = False):
         self.store = store
         self.catalog = catalog
