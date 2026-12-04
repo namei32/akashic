@@ -13,6 +13,7 @@ from plugins.models.contract import ChatModels, Embeddings, ModelError
 from plugins.turn_projection.contract import TurnProjection
 from .io import run_io
 from .learning import collect, extract, check, text
+from .micro_batch import apply_batch_coverage, make_batch_source, plan_batches
 from .retrieval import normalized, retrieve
 from .schema import Draft, Source, Kind, Fact, Retraction
 from . import management, source_retraction
@@ -32,7 +33,8 @@ class Runtime:
                  auto_learn: bool = False, mode: str = "staging",
                  strategy: str = "classic", retrieval: RetrievalConfig | None = None,
                  retrieval_model: str | None = None, hyde_enabled: bool = False, hyde_timeout: float = 3,
-                 checkpoint_learning: bool = False):
+                 checkpoint_learning: bool = False, batch_learning: bool = True,
+                 batch_turns: int = 12, idle_flush_seconds: int = 300):
         self.store = store
         self.catalog = catalog
         self.projection = projection
@@ -55,6 +57,12 @@ class Runtime:
         self.changed = asyncio.Event()
         self.current_source: str | None = None
         self.checkpoint_learning = checkpoint_learning
+        self.batch_learning = batch_learning and not checkpoint_learning
+        self.batch_turns = batch_turns
+        self.idle_flush_seconds = idle_flush_seconds
+        self.buffered_turns = 0
+        self.next_flush_delay: float | None = None
+        self._batch_members: dict[str, tuple[Source, ...]] = {}
         self.history_ready: Callable[[], bool] = lambda: False
         self.checkpoint_sources: Callable[[Sequence[Source], Mapping[str, int]], Awaitable[tuple[Source, ...]]] | None = None
         self.queries = Queries(store, scopes, models, self.vectors, max_chars=max_chars,
@@ -76,7 +84,7 @@ class Runtime:
             raise ValueError("Embedding result count mismatch")
         return tuple(normalized(v, descriptor.dimensions) for v in result.vectors)
 
-    async def sources_snapshot(self) -> tuple[Source, ...]:
+    async def sources_snapshot(self, *, flush_idle: bool = False) -> tuple[Source, ...]:
         heads = self.catalog.snapshot_heads()
         # Scope calls own a protected provider entry and stay on the host loop.
         routes = {session: self.scopes.route(session) for session in heads}
@@ -123,9 +131,33 @@ class Runtime:
             pending = tuple(ref for ref in remaining if ref not in already)
             if pending:
                 direct.append(fragment(turn, pending))
+        covered_users, applied_batches, staged_batches = await run_io(self.store.learning_coverage, excluded)
+        if self.batch_learning and not self.checkpoint_learning:
+            open_pairs = await self.catalog.open_input_sources_async()
+            open_sessions = frozenset(session_id for session_id, _ in open_pairs)
+            plan = plan_batches(
+                direct,
+                covered_users=covered_users,
+                applied_batches=applied_batches,
+                staged_batches=staged_batches,
+                batch_turns=self.batch_turns,
+                idle_flush_seconds=self.idle_flush_seconds,
+                max_batch_chars=self.max_chars * 4,
+                open_sessions=open_sessions,
+                flush_idle=flush_idle,
+                now=datetime.now(UTC),
+            )
+            self.buffered_turns = plan.buffered_turns
+            self.next_flush_delay = plan.next_flush_delay
+            self._batch_members = plan.members
+            return plan.sources
+        self.buffered_turns = 0
+        self.next_flush_delay = None
+        self._batch_members = {}
+        retained_direct = apply_batch_coverage(direct, applied_batches=applied_batches)
         checkpoint_turns = tuple(turn for turn in safe_turns if not set(turn.user_ids) & excluded)
         checkpoints = () if self.checkpoint_sources is None else await self.checkpoint_sources(checkpoint_turns, heads)
-        return tuple(sorted((*direct, *checkpoints), key=lambda row: (row.timestamp, row.session_id, row.key)))
+        return tuple(sorted((*retained_direct, *checkpoints), key=lambda row: (row.timestamp, row.session_id, row.key)))
 
     async def learn(self, source: Source) -> tuple[str, ...]:
         descriptor = self.embeddings.describe()
@@ -135,8 +167,18 @@ class Runtime:
             items = await run_io(self.store.items, source.graph)
             # Only scoped memories enter the extraction prompt.
             cues = "\n".join(row["text"] for row in json.loads(source.text) if row["role"] == "user")
-            cue_vector = (await self.vectors([cues]))[0] if items else None
-            candidates = tuple(hit.memory for hit in retrieve(items, cues, cue_vector, datetime.fromisoformat(source.timestamp), limit=12))
+            cue_vector: tuple[float, ...] | None = None
+            if items:
+                if len(cues) <= self.max_chars:
+                    cue_vector = (await self.vectors([cues]))[0]
+                else:
+                    chunks = [cues[i:i + self.max_chars] for i in range(0, len(cues), self.max_chars)]
+                    chunk_vectors = await self.vectors(chunks)
+                    dim = len(chunk_vectors[0])
+                    mean = [sum(vec[j] for vec in chunk_vectors) / len(chunk_vectors) for j in range(dim)]
+                    cue_vector = normalized(mean, dim) if any(v != 0.0 for v in mean) else chunk_vectors[0]
+            candidate_limit = 20 if source.key.startswith("batch:") else 12
+            candidates = tuple(hit.memory for hit in retrieve(items, cues, cue_vector, datetime.fromisoformat(source.timestamp), limit=candidate_limit))
             epoch = await run_io(self.store.retry_epoch)
             draft, model = await extract(source, candidates, self.models, model_id=self.model_id, retry_epoch=epoch)
             draft = await run_io(self.store.stage, source, draft, model)
@@ -155,7 +197,7 @@ class Runtime:
             self.changed.set()
 
     async def retry_failed(self, *, request_id: str, expected_version: int) -> dict[str, object]:
-        sources = await self.sources_snapshot()
+        sources = await self.sources_snapshot(flush_idle=True)
         try:
             async with self.control_lock:
                 receipt = await run_io(self.store.request_retry, request_id, expected_version,
@@ -184,14 +226,15 @@ class Runtime:
                 self.current_source = source.key
             return True
 
-    async def consume(self, *, limit: int | None = None, retry: bool = False, retry_only: bool = False) -> dict[str, object]:
+    async def consume(self, *, limit: int | None = None, retry: bool = False,
+                      retry_only: bool = False, flush_idle: bool = False) -> dict[str, object]:
         async with self.learning_lock:
             if not await self._admit():
                 return await self.status()
             if retry:
                 await run_io(self.store.retry_epoch, advance=True)
             self.errors = await run_io(self.store.failures)
-            sources = await self.sources_snapshot()
+            sources = await self.sources_snapshot(flush_idle=flush_idle)
             self.scanned(sources)
             pending_retry = set(await run_io(self.store.retry_sources))
             for key in pending_retry - set(self.last_source_keys or ()):
@@ -200,6 +243,44 @@ class Runtime:
             self.errors = await run_io(self.store.failures)
             learned = await run_io(self.store.learned)
             attempted = 0
+            did_split = False
+
+            async def attempt(source: Source, members: tuple[Source, ...] | None) -> bool:
+                nonlocal attempted, did_split
+                if limit is not None and attempted >= limit:
+                    return False
+                if not await self._admit(source):
+                    return False
+                try:
+                    attempted += 1
+                    await self.learn(source)
+                    if source.key in pending_retry:
+                        await run_io(self.store.settle_retry, source.key)
+                    return True
+                except asyncio.CancelledError:
+                    raise
+                except (ValueError, RuntimeError, TimeoutError) as error:
+                    if (not ModelError.matches(error)
+                            and source.key.startswith("batch:")
+                            and members is not None and len(members) > 1):
+                        did_split = True
+                        mid = len(members) // 2
+                        for half in (members[:mid], members[mid:]):
+                            sub = make_batch_source(half)
+                            sub_members = half if len(half) > 1 else None
+                            if not await attempt(sub, sub_members):
+                                return False
+                        if source.key in pending_retry:
+                            await run_io(self.store.settle_retry, source.key)
+                        return True
+                    self.errors[source.key] = str(error)
+                    await run_io(self.store.note_failure, source.key, str(error))
+                    if source.key in pending_retry:
+                        await run_io(self.store.settle_retry, source.key)
+                    return not ModelError.matches(error)
+                finally:
+                    self.current_source = None
+
             for source in sources:
                 if retry_only and source.key not in pending_retry:
                     continue
@@ -216,24 +297,10 @@ class Runtime:
                     if source.key in pending_retry:
                         await run_io(self.store.settle_retry, source.key)
                     continue
-                if not await self._admit(source):
+                if not await attempt(source, self._batch_members.get(source.key)):
                     break
-                try:
-                    attempted += 1
-                    await self.learn(source)
-                    if source.key in pending_retry:
-                        await run_io(self.store.settle_retry, source.key)
-                except asyncio.CancelledError:
-                    raise
-                except (ValueError, RuntimeError, TimeoutError) as error:
-                    self.errors[source.key] = str(error)
-                    await run_io(self.store.note_failure, source.key, str(error))
-                    if source.key in pending_retry:
-                        await run_io(self.store.settle_retry, source.key)
-                    if ModelError.matches(error):
-                        break
-                finally:
-                    self.current_source = None
+            if did_split:
+                self.scanned(await self.sources_snapshot(flush_idle=flush_idle))
             return await self.status()
 
     async def audit(self) -> dict[str, object]:
@@ -249,10 +316,14 @@ class Runtime:
         value = await run_io(self.store.status, self.last_source_keys)
         control = await run_io(self.store.control) if value["initialized"] else {"paused": False, "version": 0}
         return {**value, "eligible_turns": sum(key.startswith(("turn:", "turn-fragment:")) for key in self.last_source_keys or ()),
+                "eligible_batches": sum(key.startswith("batch:") for key in self.last_source_keys or ()),
                 "eligible_checkpoints": sum(key.startswith("checkpoint:") for key in self.last_source_keys or ()),
-                "eligible_sources": self.last_total, "paused": control["paused"],
+                "eligible_sources": self.last_total, "buffered_turns": self.buffered_turns,
+                "paused": control["paused"],
                 "control_version": control["version"], "auto_learn": self.auto_learn,
                 "current_source": self.current_source, "mode": self.mode,
+                "batch_learning": self.batch_learning, "batch_turns": self.batch_turns,
+                "idle_flush_seconds": self.idle_flush_seconds,
                 "checkpoint_learning": self.checkpoint_learning,
                 "checkpoint_waiting": self.checkpoint_learning and self.checkpoint_sources is None,
                 "strategy": self.queries.strategy, "history_lookup_available": self.history_lookup_available,

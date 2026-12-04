@@ -7,7 +7,7 @@ import json
 from collections.abc import AsyncGenerator, Mapping
 from contextlib import asynccontextmanager
 from typing import Literal
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from agent.plugin_composition import Context, RUNTIME_STARTED, RUNTIME_STOPPING
 from plugins.commands.contract import COMMANDS, CommandDefinition, CommandInvocation, CommandResult
 from plugins.content.contract import CONTENT
@@ -51,11 +51,22 @@ class Config(BaseModel):
     retrieval: RetrievalConfig = Field(default_factory=RetrievalConfig)
     hyde_enabled: bool = False
     hyde_timeout: float = Field(default=3, gt=0, le=60)
+    batch_learning: bool = True
+    batch_turns: int = Field(default=12, ge=2, le=40)
+    idle_flush_seconds: int = Field(default=300, ge=1, le=86400)
     checkpoint_learning: bool = False
     checkpoint_batch_turns: int = Field(default=20, ge=1, le=80)
     scope_policies: dict[str, ScopePolicy] = Field(default_factory=dict)
     sources: tuple[str, ...] = Field(default=("conversation", "programmatic", "legacy-unattributed"), min_length=1)
     max_chars: int = Field(default=6000, ge=500, le=20000)
+
+    @model_validator(mode="after")
+    def _validate_learning_mode(self) -> Config:
+        if self.checkpoint_learning and self.batch_learning:
+            if "batch_learning" in self.model_fields_set:
+                raise ValueError("batch_learning 与 checkpoint_learning 不能同时开启")
+            self.batch_learning = False
+        return self
 
 
 async def apply(ctx: Context) -> None:
@@ -70,7 +81,9 @@ async def apply(ctx: Context) -> None:
                       model_id=config.extraction_model, max_chars=config.max_chars, auto_learn=config.auto_learn, mode=config.mode,
                       strategy=config.strategy, retrieval=config.retrieval, retrieval_model=config.retrieval_model,
                       hyde_enabled=config.hyde_enabled, hyde_timeout=config.hyde_timeout,
-                      checkpoint_learning=config.checkpoint_learning)
+                      checkpoint_learning=config.checkpoint_learning,
+                      batch_learning=config.batch_learning, batch_turns=config.batch_turns,
+                      idle_flush_seconds=config.idle_flush_seconds)
     if config.checkpoint_learning:
         from .checkpoints import collect as collect_checkpoints
         async def checkpoint_material(child: Context) -> None:
@@ -115,6 +128,7 @@ async def apply(ctx: Context) -> None:
     class Backfill(Empty):
         limit: int | None = Field(default=None, ge=1)
         retry: bool = False
+        flush_idle: bool = True
     class Control(Empty):
         request_id: str | None = Field(default=None, min_length=1, max_length=128)
         expected_version: int | None = Field(default=None, ge=0, strict=True)
@@ -132,7 +146,7 @@ async def apply(ctx: Context) -> None:
         return await runtime.audit()
     async def rpc_backfill(params: BaseModel):
         request = Backfill.model_validate(params.model_dump())
-        return await runtime.consume(limit=request.limit, retry=request.retry)
+        return await runtime.consume(limit=request.limit, retry=request.retry, flush_idle=request.flush_idle)
     async def rpc_control(params: BaseModel, paused: bool):
         request = Control.model_validate(params.model_dump())
         receipt = await runtime.set_paused(paused, request_id=request.request_id,
@@ -193,7 +207,7 @@ async def apply(ctx: Context) -> None:
         option = invocation.raw_input.strip()
         if option not in {"", "retry"}:
             return CommandResult("error", "用法：/default_memory_backfill [retry]")
-        value = await runtime.consume(retry=option == "retry")
+        value = await runtime.consume(retry=option == "retry", flush_idle=True)
         if value["paused"]:
             return CommandResult("error", "学习仍处于暂停状态；请先 /default_memory_resume，再执行补学。")
         return CommandResult("error" if value["failures"] else "success", json.dumps(value, ensure_ascii=False))
@@ -277,7 +291,14 @@ async def apply(ctx: Context) -> None:
             if config.auto_learn:
                 tasks.create_task(notifications(), name="default-memory-catalog")
             while True:
-                await runtime.changed.wait()
+                delay = runtime.next_flush_delay if config.auto_learn else None
+                if delay is None:
+                    await runtime.changed.wait()
+                else:
+                    try:
+                        await asyncio.wait_for(runtime.changed.wait(), timeout=delay)
+                    except TimeoutError:
+                        pass
                 runtime.changed.clear()
                 async with ctx.runtime_scope():
                     if not config.auto_learn and not await runtime.has_retry():

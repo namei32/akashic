@@ -216,6 +216,35 @@ class Store:
                 found.setdefault(key, []).append((source_key, users))
         return found
 
+    def learning_coverage(self, excluded: frozenset[str]) -> tuple[frozenset[str], tuple[Source, ...], tuple[Source, ...]]:
+        """Return untainted applied user IDs plus applied/staged micro-batch source stubs."""
+        if not self.path.exists():
+            return frozenset(), (), ()
+        covered: set[str] = set()
+        applied_batches: list[Source] = []
+        staged_batches: list[Source] = []
+        with self.connection() as db:
+            for source_key, source_digest, raw, state in db.execute(
+                "SELECT source_key,digest,source,state FROM learning WHERE state IN ('applied','draft') "
+                "AND (source_key LIKE 'turn:%' OR source_key LIKE 'turn-fragment:%' "
+                "OR source_key LIKE 'batch:%' OR source_key LIKE 'checkpoint:%')"):
+                users = self._source_users(raw)
+                if set(users) & excluded:
+                    continue
+                if state == "applied":
+                    covered.update(users)
+                if source_key.startswith("batch:"):
+                    data = json.loads(raw)
+                    stub = Source(
+                        source_key, data["graph"], data["session_id"], data["ending_id"],
+                        data["timestamp"], tuple(data["message_ids"]), users, source_digest, "",
+                    )
+                    if state == "applied":
+                        applied_batches.append(stub)
+                    else:
+                        staged_batches.append(stub)
+        return frozenset(covered), tuple(applied_batches), tuple(staged_batches)
+
     def forgotten_evidence(self) -> frozenset[str]:
         with self.connection() as db:
             db.execute("BEGIN")
@@ -527,7 +556,7 @@ class Store:
             return {
                 "initialized": True,
                 "learning": dict(db.execute("SELECT state,count(*) FROM learning GROUP BY state")),
-                "source_counts": dict(db.execute("SELECT CASE WHEN source_key LIKE 'turn:%' OR source_key LIKE 'turn-fragment:%' THEN 'turn' WHEN source_key LIKE 'checkpoint:%' THEN 'checkpoint' ELSE 'explicit' END,count(*) FROM learning WHERE state='applied' GROUP BY 1")),
+                "source_counts": dict(db.execute("SELECT CASE WHEN source_key LIKE 'turn:%' OR source_key LIKE 'turn-fragment:%' THEN 'turn' WHEN source_key LIKE 'batch:%' THEN 'batch' WHEN source_key LIKE 'checkpoint:%' THEN 'checkpoint' ELSE 'explicit' END,count(*) FROM learning WHERE state='applied' GROUP BY 1")),
                 "memories": dict(db.execute("SELECT status,count(*) FROM memory_items GROUP BY status")),
                 "kinds": dict(db.execute("SELECT kind,count(*) FROM memory_items WHERE status='active' GROUP BY kind")),
                 "receipts": db.execute("SELECT count(*) FROM receipts").fetchone()[0],
