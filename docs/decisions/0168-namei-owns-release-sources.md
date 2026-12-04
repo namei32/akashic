@@ -23,8 +23,8 @@
 默认使用个人来源；来源不可用时按既有失败语义报错，不回退到作者仓库。
 Shell 自部署采用同一 Core 默认来源。
 
-Feed 在 `namei32/akashic-feed` 独立维护，继续使用 `feed@github` 身份。
-不属于 extra 的个人插件在私有仓库保全安装版本与源码线索；精确来源和提交写入部署清单，
+Feed 原在 `namei32/akashic-feed` 独立维护并使用 `feed@github` 身份；2026-12-04 勘误：上游已将 Feed 并入官方 extra，本项目同步将 `feed` 以及线上使用的 `code_review`、`codex_control`、`mobile_pwa` 迁入 `namei32/akashic-plugins`，统一由 `akashic pkg` 以 `@release` 身份管理；原独立仓库 `namei32/akashic-feed`、`namei32/akashic-local-plugins`、`namei32/akashic-code-review` 与 `namei32/apple-notes-plugin` 已归档只读。
+未来若仍有不属于 extra 的私有插件，继续在私有仓库保全安装版本与源码线索；精确来源和提交写入部署清单，
 不把配置、凭据或业务数据放进源码仓库。私有来源通过已授权认证或离线 bundle 更新。
 
 ## 已有实例的切换边界

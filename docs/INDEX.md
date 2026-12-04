@@ -97,7 +97,7 @@ checkout 的可执行入口。当前 CI 入口以 WORKFLOW 和工作流源码为
 
 涉及消息、记忆、附件、配置、凭据、调度、plugin-data，或裁切、压缩、重建、同步、迁移、覆盖、卸载、删除时，先读 [持久化状态地图](design/persistence-state-map.md) 的相关对象及其勘误，再按 STA-003 核对本次增、改、减与恢复方式。地图中的推断和未知不能充当删除依据。
 
-Git worktree 保存源码、测试和项目文档；Akashic `<workspace>` 保存运行数据。切分支、删源码或清理 worktree 不授权改变后者。插件 cache 和 workspace 软链接不是源码编辑入口；外置插件按 [0167](decisions/0167-plugins-ship-from-extra.md) 与 [0168](decisions/0168-namei-owns-release-sources.md) 由官方 extra 仓库（`namei32/akashic-plugins`）、独立 Feed（`namei32/akashic-feed`）及部署清单固定的私有来源维护，回到对应源码仓库并通过正式安装链验证；历史 fleet 清单、本地旧目录和旧部署快照不能扩充范围。实例取证见 [hua-home 事实入口](design/hua-home-plugin-runtime-source-of-truth.md)。
+Git worktree 保存源码、测试和项目文档；Akashic `<workspace>` 保存运行数据。切分支、删源码或清理 worktree 不授权改变后者。插件 cache 和 workspace 软链接不是源码编辑入口；外置插件按 [0167](decisions/0167-plugins-ship-from-extra.md) 与 [0168](decisions/0168-namei-owns-release-sources.md) 由官方 extra 仓库（`namei32/akashic-plugins`，含已并入的 Feed 与个人插件）及部署清单固定的来源维护，回到对应源码仓库并通过正式安装链验证；历史 fleet 清单、本地旧目录和旧部署快照不能扩充范围。实例取证见 [hua-home 事实入口](design/hua-home-plugin-runtime-source-of-truth.md)。
 
 ## 5. 维护本索引
 
