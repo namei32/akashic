@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { Worker } from "node:worker_threads";
 import { mkdtemp, writeFile, rm } from "node:fs/promises";
@@ -247,7 +248,7 @@ export class ComputerDriver extends EventEmitter {
   }
 
   /** 人工新开标签：个人浏览器里开一个窗口并提到最前，返回它的观看 id。 */
-  async openPage(url = "about:blank") {
+  async openPage(url = defaultHomeUrl()) {
     const connection = this.browser.browser;
     this.browser.creatingInternalTargets++;
     let targetId;
@@ -284,7 +285,7 @@ export class ComputerDriver extends EventEmitter {
       } else {
         this.browser.creatingInternalTargets++;
         try {
-          ({ targetId: next } = await connection.send("Target.createTarget", { url: "about:blank", newWindow: true }));
+          ({ targetId: next } = await connection.send("Target.createTarget", { url: defaultHomeUrl(), newWindow: true }));
         } finally {
           this.browser.creatingInternalTargets--;
         }
@@ -713,4 +714,10 @@ async function waitForSignal(work, signal) {
       signal?.addEventListener("abort", abort, { once: true });
     })]);
   } finally { if (abort) signal?.removeEventListener("abort", abort); }
+}
+
+function defaultHomeUrl() {
+  if (existsSync("/data/pages/home/index.html")) return "file:///data/pages/home/index.html";
+  if (existsSync("/opt/computer/default-home.html")) return "file:///opt/computer/default-home.html";
+  return "about:blank";
 }
