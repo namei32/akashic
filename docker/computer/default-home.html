@@ -1,0 +1,441 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>起始页</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f5f2eb;
+      --surface: #fbfaf6;
+      --surface-hover: #efeae0;
+      --border: #dedad0;
+      --border-strong: #bfb9ac;
+      --ink: #26231f;
+      --ink-sub: #5c5750;
+      --ink-muted: #857f76;
+      --accent: #2d4a6a;
+      --accent-fg: #fbfaf6;
+      --danger: #9e3f37;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #181714;
+        --surface: #22201c;
+        --surface-hover: #2b2924;
+        --border: #33302a;
+        --border-strong: #4d4940;
+        --ink: #e3e0d8;
+        --ink-sub: #aba79e;
+        --ink-muted: #7d7970;
+        --accent: #8fb3d9;
+        --accent-fg: #121e2b;
+        --danger: #e58d84;
+      }
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      min-height: 100%;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: system-ui, -apple-system, "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+    main {
+      max-width: 760px;
+      margin: 0 auto;
+      padding: clamp(28px, 7vh, 72px) 24px 40px;
+      display: grid;
+      gap: 28px;
+    }
+    .search-wrap {
+      display: grid;
+      gap: 10px;
+    }
+    .search-bar {
+      display: flex;
+      align-items: center;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 6px 8px 6px 14px;
+      gap: 10px;
+      transition: border-color .15s ease;
+    }
+    .search-bar:focus-within {
+      border-color: var(--accent);
+    }
+    .search-icon {
+      width: 18px;
+      height: 18px;
+      color: var(--ink-muted);
+      flex: none;
+    }
+    .search-input {
+      flex: 1;
+      min-width: 0;
+      border: 0;
+      outline: 0;
+      background: transparent;
+      color: var(--ink);
+      font: inherit;
+      font-size: 0.95rem;
+      padding: 6px 0;
+    }
+    .search-input::placeholder { color: var(--ink-muted); }
+    .engine-select {
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--ink-sub);
+      border-radius: 8px;
+      padding: 6px 10px;
+      font: inherit;
+      font-size: 0.8125rem;
+      cursor: pointer;
+      outline: 0;
+    }
+    .search-btn {
+      border: 0;
+      background: var(--accent);
+      color: var(--accent-fg);
+      border-radius: 8px;
+      padding: 7px 16px;
+      font: inherit;
+      font-size: 0.875rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .section-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .section-title {
+      font-size: 0.875rem;
+      font-weight: 600;
+      color: var(--ink-sub);
+      letter-spacing: 0.02em;
+    }
+    .toolbar {
+      display: flex;
+      gap: 8px;
+    }
+    .btn {
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--ink-sub);
+      border-radius: 8px;
+      padding: 5px 12px;
+      font: inherit;
+      font-size: 0.8125rem;
+      cursor: pointer;
+    }
+    .btn:hover { border-color: var(--border-strong); color: var(--ink); }
+    .btn-primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: var(--accent-fg);
+      font-weight: 600;
+    }
+    .btn-primary:hover { color: var(--accent-fg); opacity: .92; }
+    .add-panel {
+      display: grid;
+      grid-template-columns: 1.4fr 1fr auto auto;
+      gap: 8px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px;
+    }
+    .add-panel[hidden] { display: none; }
+    @media (max-width: 560px) {
+      .add-panel { grid-template-columns: 1fr 1fr; }
+    }
+    .field {
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--ink);
+      border-radius: 8px;
+      padding: 7px 11px;
+      font: inherit;
+      font-size: 0.85rem;
+      outline: 0;
+      min-width: 0;
+    }
+    .field:focus { border-color: var(--accent); }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(164px, 1fr));
+      gap: 12px;
+    }
+    .card-wrap {
+      position: relative;
+    }
+    .card {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      width: 100%;
+      padding: 13px 14px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      color: var(--ink);
+      text-decoration: none;
+      transition: background .12s ease, border-color .12s ease;
+    }
+    .card:hover {
+      background: var(--surface-hover);
+      border-color: var(--border-strong);
+    }
+    .badge {
+      width: 36px;
+      height: 36px;
+      border-radius: 9px;
+      display: grid;
+      place-items: center;
+      font-weight: 700;
+      font-size: 0.95rem;
+      flex: none;
+    }
+    .badge[data-hue="0"] { background: rgba(73,132,191,.16); color: #3a6fa6; }
+    .badge[data-hue="1"] { background: rgba(74,146,92,.16); color: #387a49; }
+    .badge[data-hue="2"] { background: rgba(175,112,51,.16); color: #9a5f25; }
+    .badge[data-hue="3"] { background: rgba(157,106,169,.16); color: #82518e; }
+    .badge[data-hue="4"] { background: rgba(185,100,94,.16); color: #a14d47; }
+    .badge[data-hue="5"] { background: rgba(0,147,147,.16); color: #007a7a; }
+    @media (prefers-color-scheme: dark) {
+      .badge[data-hue="0"] { color: #8abcf0; }
+      .badge[data-hue="1"] { color: #86ca97; }
+      .badge[data-hue="2"] { color: #e2a872; }
+      .badge[data-hue="3"] { color: #cfa2db; }
+      .badge[data-hue="4"] { color: #eb9d97; }
+      .badge[data-hue="5"] { color: #64cccc; }
+    }
+    .meta {
+      min-width: 0;
+      display: grid;
+      gap: 2px;
+    }
+    .name {
+      font-size: 0.9rem;
+      font-weight: 600;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .host {
+      font-size: 0.75rem;
+      color: var(--ink-muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .del-btn {
+      position: absolute;
+      top: -6px;
+      right: -6px;
+      width: 22px;
+      height: 22px;
+      border-radius: 50%;
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+      color: var(--danger);
+      display: none;
+      place-items: center;
+      cursor: pointer;
+      padding: 0;
+      font-size: 13px;
+      line-height: 1;
+    }
+    body.managing .del-btn { display: grid; }
+  </style>
+</head>
+<body>
+  <main>
+    <form class="search-wrap" id="search-form">
+      <div class="search-bar">
+        <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+          <circle cx="11" cy="11" r="7"></circle>
+          <path d="M20 20l-3.5-3.5"></path>
+        </svg>
+        <input class="search-input" id="q" type="text" placeholder="输入网址直达，或输入关键词搜索…" autocomplete="off" autofocus>
+        <select class="engine-select" id="engine" aria-label="搜索引擎">
+          <option value="https://www.google.com/search?q=">Google</option>
+          <option value="https://search.bilibili.com/all?keyword=">B 站</option>
+          <option value="https://github.com/search?q=">GitHub</option>
+          <option value="https://www.nowcoder.com/search/all?query=">牛客</option>
+          <option value="https://cn.bing.com/search?q=">Bing</option>
+        </select>
+        <button class="search-btn" type="submit">前往</button>
+      </div>
+    </form>
+
+    <section>
+      <div class="section-head" style="margin-bottom: 12px;">
+        <span class="section-title">常用导航</span>
+        <div class="toolbar">
+          <button class="btn" type="button" id="toggle-add">+ 添加</button>
+          <button class="btn" type="button" id="toggle-manage">管理</button>
+          <button class="btn" type="button" id="reset-default" hidden>恢复默认</button>
+        </div>
+      </div>
+
+      <form class="add-panel" id="add-form" hidden style="margin-bottom: 12px;">
+        <input class="field" id="site-url" type="text" placeholder="网址，如 bilibili.com" autocomplete="off">
+        <input class="field" id="site-title" type="text" placeholder="名称（可选）" maxlength="32" autocomplete="off">
+        <button class="btn btn-primary" type="submit">保存</button>
+        <button class="btn" type="button" id="cancel-add">取消</button>
+      </form>
+
+      <div class="grid" id="site-grid"></div>
+    </section>
+  </main>
+
+  <script>
+    const STORAGE_KEY = "akashic.home.shortcuts.v1";
+    const DEFAULTS = [
+      { title: "哔哩哔哩", url: "https://www.bilibili.com" },
+      { title: "牛客网", url: "https://www.nowcoder.com" },
+      { title: "GitHub", url: "https://github.com" },
+      { title: "Gmail", url: "https://mail.google.com" },
+      { title: "Google", url: "https://www.google.com" },
+      { title: "美团外卖", url: "https://h5.waimai.meituan.com/waimai/mindex/home" },
+      { title: "知乎", url: "https://www.zhihu.com" },
+      { title: "YouTube", url: "https://www.youtube.com" }
+    ];
+
+    function loadSites() {
+      try {
+        const raw = localStorage.getItem(STORAGE_KEY);
+        if (!raw) return DEFAULTS.slice();
+        const parsed = JSON.parse(raw);
+        return Array.isArray(parsed) && parsed.length ? parsed : DEFAULTS.slice();
+      } catch {
+        return DEFAULTS.slice();
+      }
+    }
+
+    function saveSites(list) {
+      sites = list;
+      try { localStorage.setItem(STORAGE_KEY, JSON.stringify(list)); } catch {}
+      render();
+    }
+
+    function hostOf(url) {
+      try { return new URL(url).hostname.replace(/^www\./i, ""); }
+      catch { return url; }
+    }
+
+    function hueOf(str) {
+      let h = 0;
+      for (let i = 0; i < str.length; i++) h = (h * 31 + str.charCodeAt(i)) >>> 0;
+      return h % 6;
+    }
+
+    function normalizeInputUrl(val) {
+      const s = val.trim();
+      if (!s) return "";
+      if (/^https?:\/\//i.test(s)) return s;
+      if (/^[a-z0-9-]+(\.[a-z0-9-]+)+([/:?#].*)?$/i.test(s) || /^localhost(:\d+)?(\/.*)?$/i.test(s)) {
+        return "https://" + s;
+      }
+      return "";
+    }
+
+    let sites = loadSites();
+    const grid = document.getElementById("site-grid");
+
+    function render() {
+      grid.replaceChildren(...sites.map((item, idx) => {
+        const wrap = document.createElement("div");
+        wrap.className = "card-wrap";
+
+        const a = document.createElement("a");
+        a.className = "card";
+        a.href = item.url;
+        const host = hostOf(item.url);
+
+        const badge = document.createElement("span");
+        badge.className = "badge";
+        badge.dataset.hue = String(hueOf(host));
+        badge.textContent = ([...(item.title || host)][0] || "?").toUpperCase();
+
+        const meta = document.createElement("span");
+        meta.className = "meta";
+        const name = document.createElement("span");
+        name.className = "name";
+        name.textContent = item.title || host;
+        const domain = document.createElement("span");
+        domain.className = "host";
+        domain.textContent = host;
+        meta.append(name, domain);
+
+        a.append(badge, meta);
+
+        const del = document.createElement("button");
+        del.className = "del-btn";
+        del.type = "button";
+        del.title = "删除 " + (item.title || host);
+        del.textContent = "×";
+        del.addEventListener("click", (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          saveSites(sites.filter((_, i) => i !== idx));
+        });
+
+        wrap.append(a, del);
+        return wrap;
+      }));
+    }
+
+    document.getElementById("search-form").addEventListener("submit", (e) => {
+      e.preventDefault();
+      const q = document.getElementById("q").value.trim();
+      if (!q) return;
+      const direct = normalizeInputUrl(q);
+      if (direct) {
+        location.href = direct;
+      } else {
+        location.href = document.getElementById("engine").value + encodeURIComponent(q);
+      }
+    });
+
+    const addForm = document.getElementById("add-form");
+    document.getElementById("toggle-add").addEventListener("click", () => {
+      addForm.hidden = !addForm.hidden;
+      if (!addForm.hidden) document.getElementById("site-url").focus();
+    });
+    document.getElementById("cancel-add").addEventListener("click", () => {
+      addForm.hidden = true;
+    });
+    addForm.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const rawUrl = document.getElementById("site-url").value.trim();
+      if (!rawUrl) return;
+      const url = /^https?:\/\//i.test(rawUrl) ? rawUrl : "https://" + rawUrl;
+      const title = document.getElementById("site-title").value.trim() || hostOf(url);
+      saveSites([...sites, { title, url }]);
+      document.getElementById("site-url").value = "";
+      document.getElementById("site-title").value = "";
+      addForm.hidden = true;
+    });
+
+    const resetBtn = document.getElementById("reset-default");
+    const manageBtn = document.getElementById("toggle-manage");
+    manageBtn.addEventListener("click", () => {
+      const on = document.body.classList.toggle("managing");
+      manageBtn.textContent = on ? "完成" : "管理";
+      resetBtn.hidden = !on;
+    });
+    resetBtn.addEventListener("click", () => {
+      saveSites(DEFAULTS.slice());
+    });
+
+    render();
+  </script>
+</body>
+</html>

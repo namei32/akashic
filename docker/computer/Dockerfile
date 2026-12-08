@@ -56,6 +56,7 @@ COPY --chown=1000:1000 docker/computer/package.json docker/computer/package-lock
 RUN cd /opt/computer && npm ci --omit=dev --no-audit --no-fund
 COPY --chown=1000:1000 docker/computer/driver /opt/computer/driver
 COPY --chown=1000:1000 docker/computer/gateway.mjs docker/computer/lifecycle.mjs /opt/computer/
+COPY --chown=1000:1000 docker/computer/default-home.html /opt/computer/default-home.html
 COPY --chown=1000:1000 docker/computer/start.sh /opt/computer/start.sh
 RUN chmod 0755 /opt/computer/start.sh
 

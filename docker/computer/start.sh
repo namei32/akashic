@@ -131,6 +131,15 @@ fi
 # 每个 Agent 标签是独立窗口，被挡住的窗口和后台标签也照常渲染、计时。
 # 关掉最后一个窗口时浏览器不退出，由 driver 补开空白页；OpenCLI 扩展调试时不弹提示条占画面。
 # 关掉往返缓存：OpenCLI 用完把标签切回空白页，旧站点页面不再在后台留一个渲染进程。
+# 初始化并选择本地常用导航起始页（优先使用 /data/pages/home/index.html 供宿主机随时修改）。
+if [ ! -f /data/pages/home/index.html ] && mkdir -p /data/pages/home 2>/dev/null; then
+  cp /opt/computer/default-home.html /data/pages/home/index.html 2>/dev/null || true
+fi
+start_url="file:///opt/computer/default-home.html"
+if [ -f /data/pages/home/index.html ]; then
+  start_url="file:///data/pages/home/index.html"
+fi
+
 # shellcheck disable=SC2086
 chromium $proxy_args \
   --user-data-dir=/data/profile \
@@ -153,7 +162,7 @@ chromium $proxy_args \
   --hide-crash-restore-bubble \
   --no-first-run \
   --no-default-browser-check \
-  about:blank &
+  "$start_url" &
 browser_pid=$!
 
 wait "$browser_pid"

@@ -874,7 +874,7 @@ const server = createServer(async (request, response) => {
       const payload = await body(request);
       if (!driver || computer.state !== "ready") throw new InputError("Computer is not awake");
       if (url.pathname === "/view/open") {
-        const address = payload.url === undefined ? "about:blank" : pageUrl(payload.url);
+        const address = payload.url === undefined ? defaultHomeUrl() : pageUrl(payload.url);
         json(response, 200, { target: await humanAction(() => driver.openPage(address)) });
         return;
       }
@@ -1061,3 +1061,9 @@ async function stop() {
 }
 process.on("SIGTERM", stop);
 process.on("SIGINT", stop);
+
+function defaultHomeUrl() {
+  if (existsSync("/data/pages/home/index.html")) return "file:///data/pages/home/index.html";
+  if (existsSync("/opt/computer/default-home.html")) return "file:///opt/computer/default-home.html";
+  return "about:blank";
+}
