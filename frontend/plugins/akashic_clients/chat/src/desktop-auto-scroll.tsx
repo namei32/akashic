@@ -102,7 +102,7 @@ export function DesktopAutoScroll({
       return;
     }
 
-    if (turnAnchoredRef.current) return;
+    if (turnAnchoredRef.current || scrollRef.current?.dataset.sessionSwitching) return;
 
     if (isAtBottom && !escapedFromLock) {
       void scrollToBottom({ animation: "instant", ignoreEscapes: false });
@@ -621,11 +621,44 @@ export function TurnRail({ revision }: { revision: string }) {
 interface ReadingPosition {
   id: string;
   offset: number;
+  seq?: number;
 }
 
-// 本标签页内每个会话读到哪里；贴近底部时不记，回来照常贴底。按最近使用保留 50 个会话，删掉的会话自然淘汰。
-const readingPositions = new Map<string, ReadingPosition>();
+// 本标签页内每个会话读到哪里；贴近底部时不记，回来照常贴底。按最近使用保留 50 个会话并同步到 sessionStorage。
+const READING_POSITIONS_KEY = "akashic.chat.reading-positions";
 const READING_POSITIONS_LIMIT = 50;
+const readingPositions = loadReadingPositions();
+
+function loadReadingPositions(): Map<string, ReadingPosition> {
+  const map = new Map<string, ReadingPosition>();
+  try {
+    const raw = window.sessionStorage.getItem(READING_POSITIONS_KEY);
+    if (!raw) return map;
+    const entries: unknown = JSON.parse(raw);
+    if (!Array.isArray(entries)) return map;
+    for (const entry of entries) {
+      if (!Array.isArray(entry) || entry.length < 2) continue;
+      const [key, value] = entry;
+      if (typeof key !== "string" || !key || typeof value !== "object" || value === null) continue;
+      const candidate = value as Record<string, unknown>;
+      if (typeof candidate.id !== "string" || !candidate.id || typeof candidate.offset !== "number" || !Number.isFinite(candidate.offset)) continue;
+      const seq = typeof candidate.seq === "number" && Number.isInteger(candidate.seq) && candidate.seq > 0 ? candidate.seq : undefined;
+      map.set(key, seq === undefined ? { id: candidate.id, offset: candidate.offset } : { id: candidate.id, offset: candidate.offset, seq });
+    }
+  } catch (error) {
+    if (!(error instanceof DOMException || error instanceof SyntaxError)) throw error;
+  }
+  return map;
+}
+
+function persistReadingPositions(): void {
+  try {
+    if (readingPositions.size === 0) window.sessionStorage.removeItem(READING_POSITIONS_KEY);
+    else window.sessionStorage.setItem(READING_POSITIONS_KEY, JSON.stringify([...readingPositions.entries()]));
+  } catch (error) {
+    if (!(error instanceof DOMException)) throw error;
+  }
+}
 
 function rememberReading(sessionId: string, position: ReadingPosition): void {
   readingPositions.delete(sessionId);
@@ -634,103 +667,408 @@ function rememberReading(sessionId: string, position: ReadingPosition): void {
     const oldest = readingPositions.keys().next().value;
     if (oldest !== undefined) readingPositions.delete(oldest);
   }
+  persistReadingPositions();
 }
 
-// 阅读区顶缘下的第一条消息：用 elementFromPoint 取，不逐条扫描；落在消息间隙时往下多探两次。
-// 横坐标取阅读列中线而不是滚动区中线：超宽屏阅读列偏左，滚动区中线会落在列外空白。
+function forgetReading(sessionId: string): void {
+  if (!readingPositions.delete(sessionId)) return;
+  persistReadingPositions();
+}
+
+// 阅读区顶缘下的第一条可见消息：按文档顺序二分定位，不受窄屏抽屉、浮层或消息间隙遮挡影响。
 function readingPosition(scroller: HTMLElement): ReadingPosition | null {
+  const anchors = scroller.querySelectorAll<HTMLElement>(".web-message-anchor[data-message-id]");
+  if (!anchors.length) return null;
   const box = scroller.getBoundingClientRect();
-  const column = scroller.querySelector(".conversation-content")?.getBoundingClientRect() ?? box;
-  const x = column.left + column.width / 2;
   const top = box.top + readingTopInset(scroller);
-  for (const dy of [2, 24, 48]) {
-    const hit = document.elementFromPoint(x, top + dy)?.closest<HTMLElement>(".web-message-anchor[data-message-id]");
-    if (hit && scroller.contains(hit)) return { id: hit.dataset.messageId ?? "", offset: hit.getBoundingClientRect().top - box.top };
+  let low = 0;
+  let high = anchors.length - 1;
+  let found = anchors.length - 1;
+  while (low <= high) {
+    const middle = (low + high) >> 1;
+    if (anchors[middle].getBoundingClientRect().bottom > top) {
+      found = middle;
+      high = middle - 1;
+    } else low = middle + 1;
+  }
+  for (let index = found; index < anchors.length; index += 1) {
+    const hit = anchors[index];
+    const rect = hit.getBoundingClientRect();
+    const id = hit.dataset.messageId ?? "";
+    if (!id || rect.height <= 0) continue;
+    const parsedSeq = Number(hit.dataset.messageSeq);
+    const seq = Number.isInteger(parsedSeq) && parsedSeq > 0 ? parsedSeq : undefined;
+    return seq === undefined ? { id, offset: rect.top - box.top } : { id, offset: rect.top - box.top, seq };
   }
   return null;
 }
 
-/** 切走再切回会话时回到上次读到的位置；那条消息不在已载入范围内时照常贴底。 */
-export function SessionReadingMemory({ sessionId, ready }: { sessionId: string; ready: string }) {
-  const { scrollRef, stopScroll } = useStickToBottomContext();
-  const restoringRef = useRef<ReadingPosition | null>(null);
-  // 逐帧恢复进行中：压回位置产生的滚动不是用户在读，不能记成阅读位置。
+// 切换定位落定状态（模块级极简订阅，供 DesktopHistoryLoader 避免在切会话首帧抢跑加载更早一页，不引起父树重渲染）。
+let sessionScrollSettled = true;
+const settledListeners = new Set<() => void>();
+function setSessionScrollSettled(next: boolean): void {
+  if (sessionScrollSettled === next) return;
+  sessionScrollSettled = next;
+  settledListeners.forEach((listener) => listener());
+}
+function subscribeSessionScrollSettled(listener: () => void): () => void {
+  settledListeners.add(listener);
+  return () => { settledListeners.delete(listener); };
+}
+
+/** 当前会话的初始定位（恢复阅读位置或贴底）是否已落定。 */
+export function useSessionScrollSettled(): boolean {
+  return useSyncExternalStore(subscribeSessionScrollSettled, () => sessionScrollSettled, () => true);
+}
+
+// 当前已稳定就绪的滚动容器与会话 ID；切换前同步抓拍依赖它，避免覆盖尚未恢复完的会话位置。
+let activeReadySession: { sessionId: string; scroller: HTMLElement } | null = null;
+
+function snapshotReading(scroller: HTMLElement, sessionId: string): void {
+  if (!sessionId || scroller.dataset.sessionSwitching) return;
+  const content = scroller.querySelector<HTMLElement>(".conversation-content");
+  if (scroller.dataset.turnAnchored) {
+    // 提问锚定态底部有 minHeight 留白，不能用 scrollHeight 差值判贴底，改看真实内容是否超出阅读底缘。
+    if (hasUnseenContentBelow(scroller, content)) {
+      const position = readingPosition(scroller);
+      if (position?.id) rememberReading(sessionId, position);
+    } else {
+      forgetReading(sessionId);
+    }
+    return;
+  }
+  const gap = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+  if (gap > 80) {
+    const position = readingPosition(scroller);
+    if (position?.id) rememberReading(sessionId, position);
+  } else {
+    forgetReading(sessionId);
+  }
+}
+
+/** 在切换或离开当前会话前同步抓拍阅读位置（此时旧会话 DOM 与滚动偏移仍完整）。 */
+export function captureSessionReading(sessionId: string): void {
+  if (!sessionId || activeReadySession?.sessionId !== sessionId) return;
+  const { scroller } = activeReadySession;
+  if (scroller.isConnected) snapshotReading(scroller, sessionId);
+}
+
+interface PendingSwitchTask {
+  sessionId: string;
+  target: ReadingPosition | null;
+  revealed: boolean;
+}
+
+const RESTORE_MAX_MS = 850;
+const RESTORE_MIN_MS = 560;
+
+/** 切走再切回会话时回到上次读到的位置；没记位置时干净贴底，不继承上一会话的锁态或偏移。 */
+export function SessionReadingMemory({
+  sessionId,
+  ready,
+  hasMore = false,
+  onRevealMissing,
+}: {
+  sessionId: string;
+  ready: string;
+  hasMore?: boolean;
+  onRevealMissing?: (seq: number) => Promise<void>;
+}) {
+  const { contentRef, escapedFromLock, scrollRef, scrollToBottom, stopScroll } = useStickToBottomContext();
+  const previousSessionRef = useRef(sessionId);
+  const pendingTaskRef = useRef<PendingSwitchTask | null>(null);
+  const activeCancelRef = useRef<(() => void) | null>(null);
   const applyingRef = useRef(false);
+  const latestRef = useRef({ hasMore, onRevealMissing, escapedFromLock });
 
-  // 必要 effect：切换会话时取出该会话的阅读位置，等消息就绪后再恢复；恢复前不记录
+  // 必要 effect：同步最新回调与锁态供异步定位循环读取，避免把它们加入会中断恢复的依赖列表
   useLayoutEffect(() => {
-    restoringRef.current = sessionId ? readingPositions.get(sessionId) ?? null : null;
-  }, [sessionId]);
+    latestRef.current = { hasMore, onRevealMissing, escapedFromLock };
+  }, [escapedFromLock, hasMore, onRevealMissing]);
 
-  // 必要 effect：消息就绪后把记住的那条消息放回原偏移；虚拟占位会让首次定位漂移，逐帧校正到稳定
+  // 必要 effect：换会话时建立本次切换定位任务、打上切换锁并中止上一会话未完的定位循环
   useLayoutEffect(() => {
-    const target = restoringRef.current;
-    if (!target || !ready) return;
-    restoringRef.current = null;
+    const previous = previousSessionRef.current;
+    previousSessionRef.current = sessionId;
+    activeCancelRef.current?.();
+    activeCancelRef.current = null;
+    activeReadySession = null;
+    const scroller = scrollRef.current;
+    if (!sessionId) {
+      pendingTaskRef.current = null;
+      applyingRef.current = false;
+      if (scroller) delete scroller.dataset.sessionSwitching;
+      setSessionScrollSettled(true);
+      return;
+    }
+    // 新会话首条消息获配 ID 不算换会话：保留刚建立的提问顶缘锚定与留白。
+    if (!previous && scroller?.dataset.turnAnchored) {
+      pendingTaskRef.current = null;
+      applyingRef.current = false;
+      delete scroller.dataset.sessionSwitching;
+      setSessionScrollSettled(true);
+      activeReadySession = { sessionId, scroller };
+      return;
+    }
+    const target = readingPositions.get(sessionId) ?? null;
+    pendingTaskRef.current = { sessionId, target, revealed: false };
     applyingRef.current = true;
-    // 1. 会话之间切换时滚动区是同一个节点；从首页（还没有对话区）切回时它才挂载，ref 与目标消息都可能晚一帧出现。
-    //    每帧重新取滚动区与锚点，找不到就等下一帧，不立即放弃。
-    const find = () => {
+    if (scroller) scroller.dataset.sessionSwitching = "true";
+    setSessionScrollSettled(false);
+    if (target) stopScroll();
+  }, [scrollRef, sessionId, stopScroll]);
+
+  // 必要 effect：卸载时清理活跃定位循环与切换锁
+  useEffect(() => () => {
+    activeCancelRef.current?.();
+    activeCancelRef.current = null;
+    activeReadySession = null;
+    setSessionScrollSettled(true);
+  }, []);
+
+  // 必要 effect：目标会话消息就绪后执行定位（恢复阅读位置或重置锁态贴底）；启动后不因后续 ready 变化中途腰斩
+  useLayoutEffect(() => {
+    const task = pendingTaskRef.current;
+    if (!task || task.sessionId !== sessionId || !ready) return;
+    if (activeCancelRef.current) return;
+
+    const finishSettle = (scroller: HTMLElement | null) => {
+      pendingTaskRef.current = null;
+      applyingRef.current = false;
+      if (scroller) delete scroller.dataset.sessionSwitching;
+      setSessionScrollSettled(true);
+      if (scroller?.isConnected) activeReadySession = { sessionId, scroller };
+    };
+
+    const startStickToBottom = () => {
+      const scroller = scrollRef.current;
+      let cancelled = false;
+      let touched = false;
+      let frame = 0;
+      let frames = 0;
+      let stable = 0;
+      let nudgedUnlock = false;
+      const inputs = ["wheel", "touchmove", "keydown", "pointerdown"] as const;
+      const onInput = () => { touched = true; };
+      inputs.forEach((type) => window.addEventListener(type, onInput, { passive: true, capture: true }));
+
+      const snapBottom = (el: HTMLElement) => {
+        const targetTop = Math.max(0, el.scrollHeight - el.clientHeight);
+        // 上一会话残留 escapedFromLock 且恰巧已在最底时，先退 2px 再贴底，让 use-stick-to-bottom 收到向下滚动并解除锁定。
+        if (latestRef.current.escapedFromLock && !nudgedUnlock && targetTop >= 2 && Math.abs(el.scrollTop - targetTop) <= 1) {
+          nudgedUnlock = true;
+          el.scrollTop = targetTop - 2;
+          return;
+        }
+        el.scrollTop = targetTop;
+      };
+
+      const cleanup = () => {
+        cancelled = true;
+        window.cancelAnimationFrame(frame);
+        inputs.forEach((type) => window.removeEventListener(type, onInput, { capture: true }));
+        if (activeCancelRef.current === cleanup) activeCancelRef.current = null;
+      };
+      activeCancelRef.current = cleanup;
+
+      if (scroller?.isConnected) {
+        snapBottom(scroller);
+        void scrollToBottom({ animation: "instant", ignoreEscapes: true });
+      }
+
+      const step = () => {
+        frame = 0;
+        const currentScroller = scrollRef.current;
+        if (cancelled || touched || frames >= 12) {
+          cleanup();
+          finishSettle(currentScroller);
+          return;
+        }
+        frames += 1;
+        if (currentScroller?.isConnected) {
+          const gap = currentScroller.scrollHeight - currentScroller.scrollTop - currentScroller.clientHeight;
+          if (gap > 2 || (latestRef.current.escapedFromLock && !nudgedUnlock)) {
+            snapBottom(currentScroller);
+            void scrollToBottom({ animation: "instant", ignoreEscapes: true });
+            stable = 0;
+          } else {
+            stable += 1;
+          }
+          if (stable >= 2 && !latestRef.current.escapedFromLock) {
+            cleanup();
+            finishSettle(currentScroller);
+            return;
+          }
+        }
+        frame = window.requestAnimationFrame(step);
+      };
+      // 同步已贴底一次；再借几帧吸收 content-visibility / 字体首帧高度变化。
+      frame = window.requestAnimationFrame(step);
+    };
+
+    const target = task.target;
+    if (!target) {
+      startStickToBottom();
+      return;
+    }
+
+    const findAnchor = () => {
       const scroller = scrollRef.current;
       const anchor = scroller?.isConnected
-        ? scroller.querySelector<HTMLElement>(`.web-message-anchor[data-message-id="${CSS.escape(target.id)}"]`) : null;
+        ? scroller.querySelector<HTMLElement>(`.web-message-anchor[data-message-id="${CSS.escape(target.id)}"]`)
+        : null;
       return scroller && anchor ? { scroller, anchor } : null;
     };
-    // 2. 同一次提交里贴底逻辑还拿着"正在贴底"的旧状态会再调一次 scrollToBottom；定位放到之后的帧里逐帧压回。
-    let frames = 0;
-    let touched = false;
-    let cancelled = false;
-    const onInput = () => { touched = true; };
-    const inputs = ["wheel", "touchmove", "keydown", "pointerdown"] as const;
-    inputs.forEach((type) => window.addEventListener(type, onInput, { passive: true, capture: true }));
-    let located = false;
-    let frame = 0;
-    const finish = () => {
-      applyingRef.current = false;
-      inputs.forEach((type) => window.removeEventListener(type, onInput, { capture: true }));
+
+    // 目标消息不在当前已载入范围内：若带 seq 且还有更早历史，先按 seq 拉回那段历史再定位。
+    const immediate = findAnchor();
+    if (!immediate && target.seq !== undefined && latestRef.current.hasMore && !task.revealed && latestRef.current.onRevealMissing) {
+      task.revealed = true;
+      let cancelled = false;
+      const cancelReveal = () => {
+        cancelled = true;
+        if (activeCancelRef.current === cancelReveal) activeCancelRef.current = null;
+      };
+      activeCancelRef.current = cancelReveal;
+      void latestRef.current.onRevealMissing(target.seq).then(
+        () => {
+          if (cancelled || pendingTaskRef.current !== task) return;
+          cancelReveal();
+          window.requestAnimationFrame(() => {
+            if (cancelled || pendingTaskRef.current !== task || activeCancelRef.current) return;
+            if (!findAnchor()) {
+              forgetReading(sessionId);
+              task.target = null;
+              startStickToBottom();
+            }
+          });
+        },
+        () => {
+          if (cancelled || pendingTaskRef.current !== task) return;
+          cancelReveal();
+          forgetReading(sessionId);
+          task.target = null;
+          startStickToBottom();
+        },
+      );
+      return;
+    }
+
+    // 同步首帧定位（paint 前完成，消除闪烁），再用 rAF + ResizeObserver 吸收延迟占位与异步内容展开。
+    let stopTimer = 0;
+    const keepStopped = () => {
+      stopScroll();
+      window.clearTimeout(stopTimer);
+      // use-stick-to-bottom 的 handleScroll 在 1ms 后可能把向下调位误判成解除锁定，紧随其后补一次 stopScroll。
+      stopTimer = window.setTimeout(() => {
+        stopTimer = 0;
+        if (!cancelled && !touched) stopScroll();
+      }, 4);
     };
+    const align = (scroller: HTMLElement, anchor: HTMLElement): number => {
+      const delta = anchor.getBoundingClientRect().top - scroller.getBoundingClientRect().top - target.offset;
+      if (Math.abs(delta) > 1) scroller.scrollTop = Math.max(0, scroller.scrollTop + delta);
+      keepStopped();
+      return delta;
+    };
+
+    const startedAt = performance.now();
+    let cancelled = false;
+    let touched = false;
+    let located = Boolean(immediate);
+    let missingFrames = 0;
+    let stableFrames = 0;
+    let frame = 0;
+    if (immediate) align(immediate.scroller, immediate.anchor);
+
+    const inputs = ["wheel", "touchmove", "keydown", "pointerdown"] as const;
+    const onInput = () => { touched = true; };
+    inputs.forEach((type) => window.addEventListener(type, onInput, { passive: true, capture: true }));
+
+    let resizeObserver: ResizeObserver | null = null;
+    const schedule = () => {
+      if (!cancelled && !frame) frame = window.requestAnimationFrame(step);
+    };
+    const cleanup = () => {
+      cancelled = true;
+      window.cancelAnimationFrame(frame);
+      window.clearTimeout(stopTimer);
+      frame = 0;
+      stopTimer = 0;
+      resizeObserver?.disconnect();
+      resizeObserver = null;
+      inputs.forEach((type) => window.removeEventListener(type, onInput, { capture: true }));
+      if (activeCancelRef.current === cleanup) activeCancelRef.current = null;
+    };
+    activeCancelRef.current = cleanup;
+
+    const currentContent = contentRef.current;
+    if (currentContent && typeof ResizeObserver !== "undefined") {
+      resizeObserver = new ResizeObserver(schedule);
+      resizeObserver.observe(currentContent);
+    }
+
     const step = () => {
       frame = 0;
-      // 3. 用户一有输入就把滚动交还给用户；最多尝试 20 帧。
-      if (cancelled || touched || frames >= 20) return finish();
-      frames += 1;
-      const found = find();
+      const elapsed = performance.now() - startedAt;
+      const currentScroller = scrollRef.current;
+      if (cancelled || touched || elapsed >= RESTORE_MAX_MS) {
+        cleanup();
+        if (!located && !touched && !cancelled) {
+          forgetReading(sessionId);
+          task.target = null;
+          startStickToBottom();
+          return;
+        }
+        finishSettle(currentScroller);
+        return;
+      }
+      const found = findAnchor();
       if (found) {
-        // 4. 第一次找到锚点时离开贴底跟随，之后的内容增长不再把视图拉回底部。
-        if (!located) stopScroll();
         located = true;
-        const delta = found.anchor.getBoundingClientRect().top - found.scroller.getBoundingClientRect().top - target.offset;
-        if (Math.abs(delta) > 1) found.scroller.scrollTop += delta;
+        const delta = align(found.scroller, found.anchor);
+        if (Math.abs(delta) <= 1) stableFrames += 1;
+        else stableFrames = 0;
+        if (stableFrames >= 3 && elapsed >= RESTORE_MIN_MS) {
+          cleanup();
+          finishSettle(found.scroller);
+          return;
+        }
+      } else if (!located) {
+        missingFrames += 1;
+        if (missingFrames >= 12) {
+          cleanup();
+          forgetReading(sessionId);
+          task.target = null;
+          startStickToBottom();
+          return;
+        }
       }
       frame = window.requestAnimationFrame(step);
     };
     frame = window.requestAnimationFrame(step);
-    return () => {
-      cancelled = true;
-      window.cancelAnimationFrame(frame);
-      finish();
-    };
-  }, [ready, scrollRef, stopScroll]);
+  }, [contentRef, ready, scrollRef, scrollToBottom, sessionId, stopScroll]);
 
-  // 必要 effect：随滚动记录阅读位置（合并到每帧一次）；等待恢复与逐帧恢复期间都不覆盖。
-  // 切换期间旧消息被清空时会话 id 可能还没变；只在消息确实属于当前会话（ready）时记录，免得清空引起的滚动抹掉旧位置。
+  // 必要 effect：随滚动与页面离开记录阅读位置（合并到每帧一次）；等待定位与恢复期间绝不覆盖。
   useEffect(() => {
     const scroller = scrollRef.current;
     if (!scroller || !sessionId || !ready) return;
     let frame = 0;
     const record = () => {
       frame = 0;
-      if (restoringRef.current || applyingRef.current) return;
-      const gap = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
-      const position = gap > 80 ? readingPosition(scroller) : null;
-      if (position?.id) rememberReading(sessionId, position);
-      else if (gap <= 80) readingPositions.delete(sessionId);
+      if (pendingTaskRef.current || applyingRef.current || scroller.dataset.sessionSwitching) return;
+      snapshotReading(scroller, sessionId);
     };
     const onScroll = () => { if (!frame) frame = window.requestAnimationFrame(record); };
+    const onHide = () => { if (document.visibilityState === "hidden") record(); };
     scroller.addEventListener("scroll", onScroll, { passive: true });
+    window.addEventListener("pagehide", record);
+    document.addEventListener("visibilitychange", onHide);
     return () => {
       window.cancelAnimationFrame(frame);
       scroller.removeEventListener("scroll", onScroll);
+      window.removeEventListener("pagehide", record);
+      document.removeEventListener("visibilitychange", onHide);
     };
   }, [ready, scrollRef, sessionId]);
 
