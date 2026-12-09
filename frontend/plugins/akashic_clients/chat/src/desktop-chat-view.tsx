@@ -7,7 +7,7 @@ import {
   ConversationContent,
   ConversationEmptyState,
 } from "@/components/ai-elements/conversation";
-import { DesktopAutoScroll, ComposerPageKeys, NarrowReadingChrome, ReadingReturnButton, SessionReadingMemory, ToggleKeepsPlace, TurnRail } from "./desktop-auto-scroll";
+import { DesktopAutoScroll, ComposerPageKeys, NarrowReadingChrome, ReadingReturnButton, SessionReadingMemory, ToggleKeepsPlace, TurnRail, useSessionScrollSettled } from "./desktop-auto-scroll";
 import { ComposerStatsLine } from "./composer-stats-line";
 import { ThinkingPlaceholder } from "./thinking-placeholder";
 import { DesktopComposer, type ComposerApi } from "./desktop-composer";
@@ -200,6 +200,7 @@ export function DesktopChatView({ controller }: DesktopChatViewProps) {
               : !hasMessages ? <DesktopEmptyState shellStatus={shellStatus} sendProblem={sendProblem} /> : (
               <MessageRendererErrorBoundary>
                 <DesktopHistoryLoader
+                  sessionId={activeSessionId}
                   firstMessageId={shownTimeline[0]?.id ?? messages[0]?.id}
                   hasMore={shownHasMore}
                   loading={historyWindow ? historyWindow.loadingOlder : historyLoadingOlder}
@@ -237,8 +238,10 @@ export function DesktopChatView({ controller }: DesktopChatViewProps) {
           {hasMessages ? <SelectionQuote onQuote={editInput} /> : null}
           {hasMessages ? <MediaGalleryViewer /> : null}
           <SessionReadingMemory sessionId={activeSessionId}
-            ready={!historyLoading && !historyWindow && timelineMessages.at(-1)?.session_id === activeSessionId
-              ? `${timelineMessages.length}:${timelineMessages[0]?.id ?? ""}` : ""} />
+            ready={!historyLoading && shownTimeline.at(-1)?.session_id === activeSessionId
+              ? `${historyWindow ? "w" : "t"}:${shownTimeline.length}:${shownTimeline[0]?.id ?? ""}` : ""}
+            hasMore={shownHasMore}
+            onRevealMissing={controller.historyWindow.reveal} />
           <TurnRail revision={`${activeSessionId}:${timelineMessages.length}:${messages.length}:${timelineMessages[0]?.id ?? ""}`} />
         </Conversation>
 
@@ -312,17 +315,20 @@ function pinFirstMessage(scroller: HTMLElement): { id: string; top: number } | n
 }
 
 function DesktopHistoryLoader({
+  sessionId,
   firstMessageId,
   hasMore,
   loading,
   onLoadOlder,
 }: {
+  sessionId: string;
   firstMessageId: string | undefined;
   hasMore: boolean;
   loading: boolean;
   onLoadOlder: () => Promise<void>;
 }) {
   const { scrollRef } = useStickToBottomContext();
+  const scrollSettled = useSessionScrollSettled();
   const rowRef = useRef<HTMLDivElement>(null);
   const busyRef = useRef(false);
   const latest = useRef({ onLoadOlder, loading });
@@ -330,10 +336,16 @@ function DesktopHistoryLoader({
   // 首条消息在滚动区里的最新位置；请求期间用户继续滚动也随之更新。
   const pinRef = useRef<{ id: string; top: number } | null>(null);
 
+  // 换会话时立刻丢弃旧会话留下的锚点与加载锁，防止新会话首次渲染按旧锚点拽偏滚动位置。
+  useLayoutEffect(() => {
+    pinRef.current = null;
+    busyRef.current = false;
+  }, [sessionId]);
+
   const load = useCallback(async () => {
-    if (busyRef.current) return;
-    busyRef.current = true;
     const scroller = scrollRef.current;
+    if (busyRef.current || scroller?.dataset.sessionSwitching) return;
+    busyRef.current = true;
     if (scroller) pinRef.current = pinFirstMessage(scroller);
     try {
       await latest.current.onLoadOlder();
@@ -360,20 +372,23 @@ function DesktopHistoryLoader({
     const pin = pinRef.current;
     if (!scroller || !pin) return;
     const anchor = scroller.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(pin.id)}"]`);
-    if (anchor && anchor !== scroller.querySelector("[data-message-id]")) scroller.scrollTop += anchor.getBoundingClientRect().top - scroller.getBoundingClientRect().top - pin.top;
+    if (anchor && anchor !== scroller.querySelector("[data-message-id]")) {
+      scroller.scrollTop += anchor.getBoundingClientRect().top - scroller.getBoundingClientRect().top - pin.top;
+      pinRef.current = null;
+    }
   }, [firstMessageId, scrollRef]);
 
-  // 3. 行进入顶部 240px 预读范围时自动加载；只在相交状态变化时触发，失败不会循环重试。
+  // 3. 切换定位落定后，行进入顶部 240px 预读范围时才自动加载；避免切会话首帧尚在顶部时抢跑。
   useEffect(() => {
     const row = rowRef.current;
     const root = scrollRef.current;
-    if (!hasMore || !row || !root || typeof IntersectionObserver === "undefined") return;
+    if (!hasMore || !scrollSettled || !row || !root || typeof IntersectionObserver === "undefined") return;
     const observer = new IntersectionObserver((entries) => {
       if (entries.some((entry) => entry.isIntersecting)) void load();
     }, { root, rootMargin: "240px 0px 0px 0px" });
     observer.observe(row);
     return () => observer.disconnect();
-  }, [hasMore, load, scrollRef]);
+  }, [hasMore, load, scrollRef, scrollSettled]);
 
   // 4. 已到对话开头时给出安静的终点标记，而不是让入口凭空消失。
   if (!hasMore) return <p className="desktop-history-start">对话开头</p>;
@@ -448,8 +463,8 @@ function useComposerClearance(wrapRef: React.RefObject<HTMLDivElement | null>): 
         else main.style.setProperty("--composer-grown", `${grown}px`);
       }
       // 2. 紧凑高度本身也会随聚焦态变化（窄屏），所以无论哪种长高，贴底时都把底部重新露出来；
-      //    正在把本轮提问锚定在阅读区顶缘时不再拉回底部。
-      if (pinned && !scroller.dataset.turnAnchored) scroller.scrollTop = scroller.scrollHeight;
+      //    正在把本轮提问锚定在阅读区顶缘、或会话切换定位中时不再拉回底部。
+      if (pinned && !scroller.dataset.turnAnchored && !scroller.dataset.sessionSwitching) scroller.scrollTop = scroller.scrollHeight;
     };
     const observer = new ResizeObserver(sync);
     observer.observe(wrap);

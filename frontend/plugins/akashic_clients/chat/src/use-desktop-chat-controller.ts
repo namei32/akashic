@@ -13,6 +13,7 @@ import { readSessionActivityFrame, useSessionActivity, type SessionHead } from "
 import { StreamProjectionStore } from "./stream-projection";
 import { canProjectWebStreamWithoutRoot, publishWebStreamChanges } from "./web-stream-projection";
 import { isGeneratingChatStatus, replyChatStatus, type ChatStatus } from "./web-chat-status";
+import { captureSessionReading } from "./desktop-auto-scroll";
 import { reportShellSession } from "./shell-rail-actions";
 import {
   ChatRequestError,
@@ -1190,6 +1191,8 @@ export function useDesktopChatController() {
   }, [stopPending]);
 
   const startNewChat = useCallback(() => {
+    // 离开当前会话前同步抓拍阅读位置（此时旧会话 DOM 与滚动偏移仍完整）。
+    if (activeSessionRef.current) captureSessionReading(activeSessionRef.current);
     adoptRef.current = null;
     setSurface("chat");
     clearChatRoute();
@@ -1241,6 +1244,8 @@ export function useDesktopChatController() {
 
   const activateSession = useCallback((sessionId: string) => {
     if (surface === "chat" && activeSessionRef.current === sessionId) return;
+    // 离开当前会话前同步抓拍阅读位置（此时旧会话 DOM 与滚动偏移仍完整）。
+    if (activeSessionRef.current) captureSessionReading(activeSessionRef.current);
     const row = sessions.find((session) => session.key === sessionId)
       ?? navigationPins.sessions.find((session) => session.key === sessionId);
     if (row) sessionScopesRef.current.set(sessionId, row.scope ?? {});
