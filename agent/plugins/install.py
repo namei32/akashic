@@ -148,6 +148,7 @@ def install_git_plugin(
     takeover: frozenset[str] = frozenset(),
     reject_pending_migrations: bool = False,
     dependency_batch: DependencyBatch | None = None,
+    prefetched_root: Path | None = None,
 ) -> PluginInstallResult:
     home = (plugins_home or plugins_root()).resolve(strict=False)
     journal = ReloadJournal(workspace)
@@ -187,12 +188,16 @@ def install_git_plugin(
         dir=marketplace_root, prefix="clone-"
     ) as clone_dir:
         clone_root = Path(clone_dir)
-        _clone_git_source(
-            source=source,
-            destination=clone_root,
-            ref_name=ref_name,
-            sparse_paths=sparse,
-        )
+        if prefetched_root is not None and not sparse:
+            _ = shutil.copytree(prefetched_root, clone_root, dirs_exist_ok=True)
+            set_artifact_origin(clone_root, source)
+        else:
+            _clone_git_source(
+                source=source,
+                destination=clone_root,
+                ref_name=ref_name,
+                sparse_paths=sparse,
+            )
         _validate_source_tree(clone_root)
         source_revision = _run_git(["rev-parse", "HEAD"], cwd=clone_root)
         if re.fullmatch(r"[0-9a-f]{40}", source_revision) is None:
