@@ -636,6 +636,8 @@ class MessageProjection(ContextModel, Protocol):
         *,
         reminder: str | None = None,
         reminder_input_id: str | None = None,
+        live_context_sha256: str | None = None,
+        live_context_input_id: str | None = None,
         actual_calls: Sequence[MessageToolCall | ContentPart] | None = None,
         content_refs: tuple[tuple[str, int], ...] = (),
         content_transformed: bool = False,

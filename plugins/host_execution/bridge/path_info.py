@@ -7,11 +7,13 @@ from plugins.host_execution.contract import (
 )
 
 import codecs
+from collections import OrderedDict
 import heapq
 import json
 import os
 from pathlib import Path
 import stat
+import threading
 from typing import Literal, cast
 from .factory import HostBridgeRpcError
 from .factory import build_file_bridge
@@ -282,8 +284,10 @@ def _file_stamp(path: Path) -> tuple[int, int, int] | None:
 
 
 # agents_chain 签名备忘：逐层 .git 探测与规则文件 stat 不变时复用上次读取，
-# 每轮材料准备不再重读相同规则文本；签名变化（含 .git 增删）即失效。
-_agents_chain_memo: tuple[tuple[object, ...], dict[str, object]] | None = None
+# 多会话/子代理并发切换工作目录时按 LRU 保留各目录链，签名变化（含 .git 增删）即失效。
+_AGENTS_CHAIN_MEMO_LIMIT = 64
+_agents_chain_memo: OrderedDict[tuple[str, int], tuple[tuple[object, ...], dict[str, object]]] = OrderedDict()
+_agents_chain_memo_lock = threading.Lock()
 
 
 def _agents_signature(current: Path) -> tuple[object, ...]:
@@ -331,12 +335,19 @@ def _read_rule(path: Path, budget: int) -> dict[str, object]:
 
 def _agents_chain_memoized(current: Path, max_bytes: int) -> dict[str, object]:
     """签名未变复用上次的链读取；memo 只覆盖 chain，路径与目录状态仍逐次实测。"""
-    global _agents_chain_memo
-    signature = (str(current), max_bytes, _agents_signature(current))
-    if _agents_chain_memo is not None and _agents_chain_memo[0] == signature:
-        return _agents_chain_memo[1]
+    key = (str(current), max_bytes)
+    signature = _agents_signature(current)
+    with _agents_chain_memo_lock:
+        cached = _agents_chain_memo.get(key)
+        if cached is not None and cached[0] == signature:
+            _agents_chain_memo.move_to_end(key)
+            return cached[1]
     chain = _agents_chain(current, max_bytes)
-    _agents_chain_memo = (signature, chain)
+    with _agents_chain_memo_lock:
+        _agents_chain_memo[key] = (signature, chain)
+        _agents_chain_memo.move_to_end(key)
+        while len(_agents_chain_memo) > _AGENTS_CHAIN_MEMO_LIMIT:
+            _ = _agents_chain_memo.popitem(last=False)
     return chain
 
 
