@@ -5,6 +5,7 @@ import hashlib
 import json
 import sqlite3
 import re
+import threading
 from contextlib import contextmanager
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
@@ -49,11 +50,65 @@ def digest(value: object) -> str:
     return hashlib.sha256(encode(value).encode()).hexdigest()
 
 
+_RO_POOL_LIMIT = 4
+
+
 class Store:
     """No handle to sessions.db, attachments, Markdown or Akasha graphs."""
 
     def __init__(self, path: Path):
         self.path = path
+        self._lock = threading.Lock()
+        self._ro_pool: list[sqlite3.Connection] = []
+        self._pool_inode: tuple[int, int] | None = None
+        self._conn_dv: dict[int, int] = {}
+        self._write_gen = 0
+        self._ext_gen = 0
+        self._closed = False
+        self._items_cache: dict[str, tuple[tuple[object, ...], tuple[Memory, ...]]] = {}
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            pooled = list(self._ro_pool)
+            self._ro_pool.clear()
+            self._conn_dv.clear()
+            self._items_cache.clear()
+            self._pool_inode = None
+        for db in pooled:
+            try:
+                db.close()
+            except sqlite3.Error:
+                pass
+
+    def _file_inode(self) -> tuple[int, int] | None:
+        try:
+            info = self.path.stat()
+        except OSError:
+            return None
+        return (info.st_dev, info.st_ino)
+
+    def _db_stamp(self, db: sqlite3.Connection) -> tuple[object, ...]:
+        try:
+            info = self.path.stat()
+            main_stamp: tuple[int, ...] = (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size)
+        except OSError:
+            main_stamp = ()
+        wal_path = self.path.with_name(self.path.name + "-wal")
+        try:
+            wal_info = wal_path.stat()
+            wal_stamp: tuple[int, ...] = (wal_info.st_mtime_ns, wal_info.st_size)
+        except OSError:
+            wal_stamp = ()
+        dv_row = db.execute("PRAGMA data_version").fetchone()
+        dv = 0 if dv_row is None else int(dv_row[0])
+        conn_id = id(db)
+        with self._lock:
+            prev_dv = self._conn_dv.get(conn_id)
+            if prev_dv is not None and prev_dv != dv:
+                self._ext_gen += 1
+            self._conn_dv[conn_id] = dv
+            return (main_stamp, wal_stamp, self._write_gen, self._ext_gen)
 
     def initialize(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -94,17 +149,73 @@ class Store:
 
     @contextmanager
     def connection(self, *, create: bool = False, write: bool = False) -> Iterator[sqlite3.Connection]:
-        mode = "rwc" if create else "rw" if write else "ro"
-        db = sqlite3.connect(f"{self.path.as_uri()}?mode={mode}", uri=True, timeout=30)
-        db.row_factory = sqlite3.Row
+        if create or write:
+            mode = "rwc" if create else "rw"
+            db = sqlite3.connect(f"{self.path.as_uri()}?mode={mode}", uri=True, timeout=30)
+            db.row_factory = sqlite3.Row
+            try:
+                if create:
+                    with self._lock:
+                        self._closed = False
+                    db.execute("PRAGMA journal_mode=WAL")
+                db.execute("PRAGMA synchronous=NORMAL")
+                yield db
+            finally:
+                with self._lock:
+                    self._write_gen += 1
+                    self._items_cache.clear()
+                db.close()
+            return
+
+        inode = self._file_inode()
+        pooled: sqlite3.Connection | None = None
+        stale: list[sqlite3.Connection] = []
+        with self._lock:
+            if inode is None or (self._pool_inode is not None and self._pool_inode != inode):
+                stale = list(self._ro_pool)
+                self._ro_pool.clear()
+                self._conn_dv.clear()
+                self._items_cache.clear()
+                self._pool_inode = inode
+            elif self._ro_pool and not self._closed:
+                pooled = self._ro_pool.pop()
+        for old in stale:
+            try:
+                old.close()
+            except sqlite3.Error:
+                pass
+        if pooled is None:
+            db = sqlite3.connect(f"{self.path.as_uri()}?mode=ro", uri=True, timeout=30, check_same_thread=False)
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA query_only=ON")
+            with self._lock:
+                if inode is not None:
+                    self._pool_inode = inode
+        else:
+            db = pooled
         try:
-            if create:
-                db.execute("PRAGMA journal_mode=WAL")
-            if create or write:
-                db.execute("PRAGMA synchronous=FULL")
             yield db
         finally:
-            db.close()
+            reusable = True
+            try:
+                if db.in_transaction:
+                    db.rollback()
+            except sqlite3.Error:
+                reusable = False
+            current_inode = self._file_inode()
+            return_to_pool = False
+            if reusable and current_inode is not None:
+                with self._lock:
+                    if not self._closed and self._pool_inode == current_inode and len(self._ro_pool) < _RO_POOL_LIMIT:
+                        self._ro_pool.append(db)
+                        return_to_pool = True
+            if not return_to_pool:
+                with self._lock:
+                    self._conn_dv.pop(id(db), None)
+                try:
+                    db.close()
+                except sqlite3.Error:
+                    pass
 
     def space(self, identity: str, dimension: int, *, initialize: bool = False) -> None:
         encoded = encode([identity, dimension])
@@ -161,6 +272,21 @@ class Store:
         with self.connection() as db:
             return frozenset(row[0] for row in db.execute("SELECT message_id FROM source_retractions"))
 
+    def _project_origins(
+        self,
+        item: Memory,
+        origins: Sequence[tuple[str, str | None]],
+        removed: set[str],
+    ) -> Memory:
+        for raw_evidence, raw_source in origins:
+            if raw_source is None:
+                raise ValueError("Memory origin has no learning source")
+            refs = self._references(raw_evidence)
+            context = self._source_users(raw_source)
+            if not (set(refs) | set(context)) & removed:
+                return replace(item, fact=item.fact.model_copy(update={"evidence_ids": refs}))
+        raise ValueError("Active memory has no surviving source evidence")
+
     def project(self, db: sqlite3.Connection, row: sqlite3.Row,
                 retracted: set[str] | None = None) -> Memory:
         """Read active facts with surviving evidence, retaining canonical rows."""
@@ -168,28 +294,52 @@ class Store:
         removed = self._retracted(db, item.graph) if retracted is None else retracted
         if item.status != "active" or not removed:
             return item
-        for origin in db.execute(
-            "SELECT o.evidence_ids,l.source FROM origins o LEFT JOIN learning l ON l.source_key=o.source_key "
-            "WHERE o.memory_id=? ORDER BY o.rowid", (item.id,)):
-            if origin[1] is None:
-                raise ValueError("Memory origin has no learning source")
-            refs = self._references(origin[0])
-            context = self._source_users(origin[1])
-            if not (set(refs) | set(context)) & removed:
-                return replace(item, fact=item.fact.model_copy(update={"evidence_ids": refs}))
-        raise ValueError("Active memory has no surviving source evidence")
+        origins = [
+            (cast(str, origin[0]), cast(str | None, origin[1]))
+            for origin in db.execute(
+                "SELECT o.evidence_ids,l.source FROM origins o LEFT JOIN learning l ON l.source_key=o.source_key "
+                "WHERE o.memory_id=? ORDER BY o.rowid", (item.id,),
+            )
+        ]
+        return self._project_origins(item, origins, removed)
 
     def items(self, graph: str) -> tuple[Memory, ...]:
         with self.connection() as db:
             db.execute("BEGIN")
+            stamp = self._db_stamp(db)
+            with self._lock:
+                cached = self._items_cache.get(graph)
+                if cached is not None and cached[0] == stamp:
+                    return cached[1]
             rows = db.execute("SELECT * FROM memory_items WHERE graph=? AND status='active' ORDER BY id", (graph,)).fetchall()
             removed = self._retracted(db, graph)
-            found = tuple(self.project(db, row, removed) for row in rows)
-        dimension = self.dimension()
+            if not removed or not rows:
+                found = tuple(self.decode(row) for row in rows)
+            else:
+                origins_by_id: dict[str, list[tuple[str, str | None]]] = {}
+                for memory_id, raw_evidence, raw_source in db.execute(
+                    "SELECT o.memory_id,o.evidence_ids,l.source FROM origins o "
+                    "JOIN memory_items m ON m.id=o.memory_id "
+                    "LEFT JOIN learning l ON l.source_key=o.source_key "
+                    "WHERE m.graph=? AND m.status='active' ORDER BY o.rowid",
+                    (graph,),
+                ):
+                    origins_by_id.setdefault(cast(str, memory_id), []).append(
+                        (cast(str, raw_evidence), cast(str | None, raw_source))
+                    )
+                found = tuple(
+                    self._project_origins(self.decode(row), origins_by_id.get(cast(str, row["id"]), ()), removed)
+                    for row in rows
+                )
+            dim_row = db.execute("SELECT value FROM metadata WHERE key='embedding_space'").fetchone()
+            dimension = None if dim_row is None else int(json.loads(dim_row[0])[1])
         if found and dimension is None:
             raise ValueError("Stored memories have no embedding space")
         for item in found:
             normalized(item.vector, dimension or 0)
+        with self._lock:
+            if self._write_gen == stamp[2]:
+                self._items_cache[graph] = (stamp, found)
         return found
 
     def learned(self) -> dict[str, tuple[str, str]]:

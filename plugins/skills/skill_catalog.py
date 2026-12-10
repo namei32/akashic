@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 from copy import deepcopy
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
@@ -28,13 +29,16 @@ logger = logging.getLogger(__name__)
 
 
 _UNRESOLVABLE_NOTED: set[str] = set()
+_UNRESOLVABLE_LOCK = threading.Lock()
 
 
 # 技能目录 resolve 失败会被跳过；每个目录只记一次。
 def _note_unresolvable(skill_dir: Path) -> None:
-    if str(skill_dir) in _UNRESOLVABLE_NOTED:
-        return
-    _UNRESOLVABLE_NOTED.add(str(skill_dir))
+    key = str(skill_dir)
+    with _UNRESOLVABLE_LOCK:
+        if key in _UNRESOLVABLE_NOTED:
+            return
+        _UNRESOLVABLE_NOTED.add(key)
     logger.warning("[paused] 技能目录无法解析，已跳过: %s", skill_dir.name)
 
 
@@ -132,6 +136,7 @@ class SkillCatalogParser:
         self._processes = processes
         capability_checker = processes.requirements_checker()
         self._capability_checker = capability_checker
+        self._lock = threading.Lock()
         self._shell_path: str | None = None
         self._frontmatter: dict[str, dict[str, Any]] = {}
         # 目录签名缓存：签名覆盖目录项、SKILL.md (mtime,size) 与能力可用性，
@@ -160,12 +165,15 @@ class SkillCatalogParser:
                 entries.append((child.name, None))
         return ("ready", *entries)
 
-    def _requirements_signature(self) -> tuple[object, ...]:
+    def _requirements_signature(self, cached_catalog: SkillCatalog | None = None) -> tuple[object, ...]:
         """用上次 catalog 的 requires 重估当前可用性；文件未变则 requires 未变。"""
-        if self._scan_cache is None:
+        if cached_catalog is None:
+            with self._lock:
+                cached_catalog = None if self._scan_cache is None else self._scan_cache[1]
+        if cached_catalog is None:
             return ()
         results: list[object] = []
-        for record in self._scan_cache[1].records:
+        for record in cached_catalog.records:
             requires = record.config.get("requires", {})
             if not isinstance(requires, dict):
                 continue
@@ -223,8 +231,10 @@ class SkillCatalogParser:
         signature = self._signature(
             assets, workspace_dir=workspace_dir, user_dir=user_dir, category=category,
         )
-        if signature is not None and self._scan_cache is not None and self._scan_cache[0] == signature:
-            return self._scan_cache[1]
+        with self._lock:
+            cached = self._scan_cache
+            if signature is not None and cached is not None and cached[0] == signature:
+                return cached[1]
         records: dict[str, SkillRecord] = {}
         parsed: dict[str, dict[str, Any]] = {}
 
@@ -299,18 +309,19 @@ class SkillCatalogParser:
             )
 
         # 3. 只保留本次目录实际出现的元数据；签名未变时整次读取复用上次 catalog。
-        self._frontmatter = parsed
         catalog = SkillCatalog(
             records=tuple(records[name] for name in sorted(records)),
             sources=tuple(sources),
         )
-        if signature is not None:
-            # 未来扫描的 requires 签名取自本次 catalog；先落缓存再重估该段。
-            self._scan_cache = (signature, catalog)
-            self._scan_cache = (
-                (*signature[:-1], ("requires", self._requirements_signature())),
-                catalog,
-            )
+        final_signature = (
+            None
+            if signature is None
+            else (*signature[:-1], ("requires", self._requirements_signature(catalog)))
+        )
+        with self._lock:
+            self._frontmatter = parsed
+            if final_signature is not None:
+                self._scan_cache = (final_signature, catalog)
         return catalog
 
     def _build_record(
@@ -352,7 +363,10 @@ class SkillCatalogParser:
         if len(parts) < 3:
             return {}
         text = parts[1]
-        meta = parsed.get(text, self._frontmatter.get(text))
+        meta = parsed.get(text)
+        if meta is None:
+            with self._lock:
+                meta = self._frontmatter.get(text)
         if meta is None:
             loaded = cast(object, yaml.safe_load(text) or {})
             meta = ({str(key): value for key, value in cast(dict[object, Any], loaded).items()}
@@ -415,26 +429,31 @@ class SkillCatalogParser:
         return ", ".join(missing)
 
     def _binary_search_path(self) -> str:
-        if self._shell_path is None:
-            if os.name == "nt":
-                self._shell_path = os.environ.get("PATH", "")
-            else:
-                shell = self._processes.resolve_shell()
-                result = subprocess.run(
-                    shell.derive_argv("command env -0", login=True),
-                    check=True,
-                    capture_output=True,
-                    timeout=10,
-                )
-                paths = [
-                    item[5:]
-                    for item in result.stdout.split(b"\0")
-                    if item.startswith(b"PATH=")
-                ]
-                if not paths:
-                    raise RuntimeError(f"用户 login shell 未导出 PATH: {shell.path}")
-                self._shell_path = os.fsdecode(paths[-1])
-        return self._shell_path
+        with self._lock:
+            if self._shell_path is not None:
+                return self._shell_path
+        if os.name == "nt":
+            resolved = os.environ.get("PATH", "")
+        else:
+            shell = self._processes.resolve_shell()
+            result = subprocess.run(
+                shell.derive_argv("command env -0", login=True),
+                check=True,
+                capture_output=True,
+                timeout=10,
+            )
+            paths = [
+                item[5:]
+                for item in result.stdout.split(b"\0")
+                if item.startswith(b"PATH=")
+            ]
+            if not paths:
+                raise RuntimeError(f"用户 login shell 未导出 PATH: {shell.path}")
+            resolved = os.fsdecode(paths[-1])
+        with self._lock:
+            if self._shell_path is None:
+                self._shell_path = resolved
+            return self._shell_path
 
     @staticmethod
     def _string_list(value: object) -> list[str]:

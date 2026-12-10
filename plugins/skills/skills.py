@@ -5,6 +5,7 @@ import json
 import re
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from typing import Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -12,7 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from core.common.file_io import run_file_io
 
 from plugins.host_execution.contract import PROCESSES
-from agent.plugin_composition import Context
+from agent.plugin_composition import Context, RuntimeScope
 from plugins.assets.contract import INSTALLED_ASSETS, InstalledAsset
 from plugins.ledger.contract import ContentPart, Input, Message, json_value
 
@@ -178,22 +179,76 @@ def selected_reminder(records: tuple[SkillRecord, ...], snapshot: tuple[Message,
         "不必再调用技能读取工具。相对路径以各技能的资源目录为根。\n\n" + "\n\n".join(sections))}
 
 
+@dataclass
+class _CatalogFlight:
+    task: asyncio.Task[SkillCatalog]
+    scope: RuntimeScope
+    waiters: int = 0
+
+
 async def register_skills(ctx: Context) -> SkillInspectionProvider:
     """从当前来源热读取 Skill，不复制目录或保留历史资源树；返回只读目录供本插件的界面查询。"""
     read_assets = ctx.require(INSTALLED_ASSETS)
     parser = SkillCatalogParser(ctx.require(PROCESSES))
-    io_lock = asyncio.Lock()
+    in_flight: _CatalogFlight | None = None
 
     async def read_catalog(assets: tuple[InstalledAsset, ...]) -> SkillCatalog:
         """读取当前文件与依赖；文件线程完成后才释放贡献者租约。"""
         workspace_dir = ctx.runtime.workspace
         return await run_file_io(lambda: parser.parse(assets, workspace_dir=workspace_dir))
 
+    async def _scan_once(scope: RuntimeScope) -> SkillCatalog:
+        async with scope, read_assets.open(ctx, category="skills") as assets:
+            return await read_catalog(assets)
+
+    async def coalesced_catalog() -> SkillCatalog:
+        """并发会话/子代理共享同一次在途目录扫描；最后一个等待者取消时排空租约后再返回取消。"""
+        nonlocal in_flight
+        flight = in_flight
+        if flight is None or flight.task.done():
+            with ctx.call_scope():
+                scope = ctx.capture_runtime_scope()
+            try:
+                task = asyncio.create_task(_scan_once(scope))
+            except BaseException:
+                scope.discard()
+                raise
+            flight = _CatalogFlight(task=task, scope=scope)
+            in_flight = flight
+        flight.waiters += 1
+        try:
+            result = await asyncio.shield(flight.task)
+        except asyncio.CancelledError:
+            flight.waiters -= 1
+            if flight.waiters == 0:
+                if in_flight is flight:
+                    in_flight = None
+                _ = flight.task.cancel()
+                while not flight.task.done():
+                    try:
+                        _ = await asyncio.shield(asyncio.gather(flight.task, return_exceptions=True))
+                    except asyncio.CancelledError:
+                        continue
+                flight.scope.discard()
+            raise
+        except BaseException:
+            flight.waiters -= 1
+            if in_flight is flight:
+                in_flight = None
+            if flight.task.done():
+                flight.scope.discard()
+            raise
+        else:
+            flight.waiters -= 1
+            if in_flight is flight:
+                in_flight = None
+            flight.scope.discard()
+            return result
+
     @ctx.entrypoint
     async def read_inspection_catalog() -> SkillCatalog:
         """读取结束前保留技能 owner 与资产贡献者。"""
-        async with io_lock, read_assets.open(ctx, category="skills") as assets:
-            return await read_catalog(assets)
+        return await coalesced_catalog()
 
     inspection = SkillInspectionProvider(read_inspection_catalog)
     _ = await ctx.provide(SKILL_INSPECTION, inspection)
@@ -215,20 +270,15 @@ async def register_skills(ctx: Context) -> SkillInspectionProvider:
 
     async def prepare(snapshot: tuple[Message, ...], source: str) -> Mapping[str, object]:
         """常驻技能与工具读取均使用当前目录。"""
-        async with io_lock, read_assets.open(ctx, category="skills") as assets:
-            workspace_dir = ctx.runtime.workspace
-
-            def prepare_prompt() -> Mapping[str, object]:
-                catalog = parser.parse(assets, workspace_dir=workspace_dir)
-                if prompt_memo and prompt_memo[0][0] is catalog and prompt_memo[0][1] == workspace_dir:
-                    prompt = prompt_memo[0][2]
-                else:
-                    prompt = build_prompt(catalog.records)
-                    prompt_memo[:] = [(catalog, workspace_dir, prompt)]
-                selected = selected_reminder(catalog.records, snapshot, source)
-                return prompt if selected is None else {**prompt, "reminders": (selected,)}
-
-            return await run_file_io(prepare_prompt)
+        workspace_dir = ctx.runtime.workspace
+        catalog = await coalesced_catalog()
+        if prompt_memo and prompt_memo[0][0] is catalog and prompt_memo[0][1] == workspace_dir:
+            prompt = prompt_memo[0][2]
+        else:
+            prompt = build_prompt(catalog.records)
+            prompt_memo[:] = [(catalog, workspace_dir, prompt)]
+        selected = selected_reminder(catalog.records, snapshot, source)
+        return prompt if selected is None else {**prompt, "reminders": (selected,)}
 
     def build_prompt(records: tuple[SkillRecord, ...]) -> Mapping[str, object]:
         """在文件线程构造本次提示，不生成资源副本。"""

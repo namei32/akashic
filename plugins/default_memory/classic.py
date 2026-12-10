@@ -97,23 +97,31 @@ def retrieve(items: Sequence[Memory], query: str, vectors: Sequence[Sequence[flo
     config = config or RetrievalConfig()
     active = {item.id: item for item in items if item.status == "active"}
     dense: dict[str, float] = {}
+    hotness_cache: dict[str, float] = {}
     for vector in vectors:
         lane: list[tuple[str, float]] = []
         for item in active.values():
             semantic = cosine(vector, item.vector)
             if semantic < config.semantic_threshold:
                 continue
-            score = round((1 - config.hotness_alpha) * semantic + config.hotness_alpha * hotness(item, now, config), 4)
+            item_hotness = hotness_cache.get(item.id)
+            if item_hotness is None:
+                item_hotness = hotness(item, now, config)
+                hotness_cache[item.id] = item_hotness
+            score = round((1 - config.hotness_alpha) * semantic + config.hotness_alpha * item_hotness, 4)
             lane.append((item.id, score))
         for identity, score in sorted(lane, key=lambda row: (-row[1], row[0]))[:limit]:
             dense[identity] = max(dense.get(identity, -1), score)
     query_terms = extract_terms(query)
     lexical: dict[str, float] = {}
     if query_terms:
+        lowered_terms = tuple(term.lower() for term in query_terms)
+        term_count = len(lowered_terms)
         for item in active.values():
-            matched = sum(term.lower() in item.fact.summary.lower() for term in query_terms)
+            summary_lower = item.fact.summary.lower()
+            matched = sum(term in summary_lower for term in lowered_terms)
             if matched:
-                lexical[item.id] = matched / len(query_terms)
+                lexical[item.id] = matched / term_count
     ranked_dense = sorted(dense, key=lambda identity: (-dense[identity], identity))
     ranked_keyword = sorted(lexical, key=lambda identity: (-lexical[identity], -active[identity].reinforcement, identity))
     ranked_keyword = ranked_keyword[:max(30, limit * 2)]

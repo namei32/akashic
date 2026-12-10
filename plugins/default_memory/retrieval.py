@@ -22,7 +22,7 @@ def terms(text: str) -> tuple[str, ...]:
 def normalized(vector: Sequence[float], dimension: int) -> tuple[float, ...]:
     if len(vector) != dimension or not all(type(v) in (int, float) and math.isfinite(v) for v in vector):
         raise ValueError("Invalid memory embedding shape")
-    norm = math.sqrt(sum(v * v for v in vector))
+    norm = math.sqrt(math.sumprod(vector, vector))
     if norm <= 0 or not math.isfinite(norm):
         raise ValueError("Memory embedding must have finite positive norm")
     return tuple(v / norm for v in vector)
@@ -31,7 +31,7 @@ def normalized(vector: Sequence[float], dimension: int) -> tuple[float, ...]:
 def cosine(left: Sequence[float], right: Sequence[float]) -> float:
     if len(left) != len(right):
         raise ValueError("Cannot compare different embedding spaces")
-    return sum(a * b for a, b in zip(left, right, strict=True))
+    return math.sumprod(left, right)
 
 
 def heat(memory: Memory, now: datetime) -> float:

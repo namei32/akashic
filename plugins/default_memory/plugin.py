@@ -337,6 +337,7 @@ async def apply(ctx: Context) -> None:
                 await watcher
             except asyncio.CancelledError:
                 pass
+        await run_io(store.close)
         if lock_handle is not None:
             lock_handle.close()
             lock_handle = None

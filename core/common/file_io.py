@@ -6,30 +6,35 @@ import asyncio
 from contextvars import copy_context
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import TypeVar, cast
+from typing import Literal, TypeVar, cast
 
 T = TypeVar("T")
+FileIoLane = Literal["interactive", "bulk"]
 
 
 @dataclass
 class _FileIoState:
-    slots: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(4))
+    interactive_slots: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(4))
+    bulk_slots: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(4))
     users: int = 0
 
 
 _FILE_IO_SLOTS: dict[asyncio.AbstractEventLoop, _FileIoState] = {}
 
 
-async def run_file_io(fn: Callable[[], T]) -> T:
-    """最多四个磁盘操作并行；取消后仍等物理工作结束才归还锁与 owner。"""
+async def run_file_io(fn: Callable[[], T], *, lane: FileIoLane = "interactive") -> T:
+    """交互与后台批量各自最多四个磁盘操作并行；取消后仍等物理工作结束才归还锁与 owner。"""
+    if lane not in ("interactive", "bulk"):
+        raise ValueError(f"未知的 file_io 通道: {lane}")
     # 1. 等待名额时可以取消；线程启动后不能把取消当作工作已结束。
     loop = asyncio.get_running_loop()
     state = _FILE_IO_SLOTS.get(loop)
     if state is None:
         state = _FILE_IO_SLOTS[loop] = _FileIoState()
+    slots = state.bulk_slots if lane == "bulk" else state.interactive_slots
     state.users += 1
     try:
-        async with state.slots:
+        async with slots:
             work = loop.run_in_executor(None, copy_context().run, fn)
             cancelled: asyncio.CancelledError | None = None
             while not work.done():

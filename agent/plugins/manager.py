@@ -745,7 +745,7 @@ class PluginManager:
         try:
             prepared = await run_file_io(lambda: prepare_plugin_input(
                 mod, workspace=self._workspace, selection=self._selection, initial=initial,
-            ))
+            ), lane="bulk")
         except PluginSourceContentError as error:
             phase: Literal["compile", "source", "identity"] = "identity"
             if isinstance(error, PluginSourceCompileError):
@@ -2152,10 +2152,13 @@ class PluginManager:
         self.require_installed_plugin(plugin_id)
         # 外部前置条件（docker、命令行工具）曾未满足而被关闭的插件，启用前重新检测。
         if enabled:
-            await run_file_io(lambda: check_before_enable(self._workspace, plugin_id, installed_head(self.installed_plugins_home, plugin_id)))
+            await run_file_io(
+                lambda: check_before_enable(self._workspace, plugin_id, installed_head(self.installed_plugins_home, plugin_id)),
+                lane="bulk",
+            )
             images = self._plugin_images(plugin_id)
             if images:
-                _ = await run_file_io(lambda: ensure_images(images))
+                _ = await run_file_io(lambda: ensure_images(images), lane="bulk")
         _ = set_plugin_choice(self._workspace, plugin_id, enabled=enabled, distribution=self._distribution.root)
         # 2. 停用沿用排空路径，依赖它的插件由组合图转入等待。
         if not enabled:
@@ -2467,7 +2470,7 @@ class PluginManager:
         }
         prepared = await run_file_io(lambda: prepare_plugin_input(
             mod, workspace=self._workspace, selection=self._selection, initial=plugin_id not in selected_ids,
-        ))
+        ), lane="bulk")
         plugin_id = prepared.plugin_id
         # 1. Preparation owns only the returned generation; no candidate Root is built.
         namespace = secrets.token_hex(12)
