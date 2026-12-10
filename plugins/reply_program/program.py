@@ -180,6 +180,12 @@ async def run_reply(
             )
 
         artifacts: Mapping[str, tuple[Mapping[str, Any], ...]] = {}
+        attachments_by_id: dict[str, tuple[Any, ...]] = {}
+        keep_attachments: tuple[Any, ...] | None = () if not keep_input_ids else None
+        primed_initial_attachments = False
+        _non_artifact_kinds = frozenset({
+            "text", "model.facts", "model.tool_rejection", "context.summary", "context.notice",
+        })
         def render(part: ContentPart):
             return model_content.render(part, artifacts=artifacts, read_message=reader.get)
         projection = model_projection.create(
@@ -192,7 +198,7 @@ async def run_reply(
 
         # 2. 内容协议提示与解码来自同一 view；Context 仍只接收已取得的材料。
         async def build_materials(messages: tuple[Message, ...]) -> MaterialData:
-            nonlocal artifacts
+            nonlocal artifacts, keep_attachments, primed_initial_attachments
             mark("materials.begin")
             if history == "own":
                 messages = own_messages(messages, source)
@@ -204,23 +210,53 @@ async def run_reply(
             if render_content is None:
                 summary = cast(SummaryData | None, result.get("summary"))
                 covered = set() if summary is None else set(cast(tuple[str, ...], summary["source_message_ids"]))
-                # 附件关系逐条查库，留在 worker 内，不占事件循环。
+                # 附件关系按不可变消息身份跨步增量缓存；首步一次批量查齐，后续无附件新步骤零线程切换。
                 # 已从模型视图隐藏的内容不会渲染，它的附件不占本次视图预算。
                 rejected = rejected_segments(messages)
-                identities = tuple(
-                    message.message_id for message in messages
+                visible_messages = tuple(
+                    message for message in messages
                     if (message.message_id not in covered or message.message_id in keep_input_ids)
                     and message.message_id not in rejected
                     and not (isinstance(message.body, ToolResult) and message.body.call_ref.message_id in rejected)
                 )
-                refs = await run_file_io(lambda: reader.attachments_for(identities))
+                identities = tuple(message.message_id for message in visible_messages)
+                if primed_initial_attachments:
+                    for message in visible_messages:
+                        mid = message.message_id
+                        if mid in attachments_by_id or message.session_id != reader.session_id:
+                            continue
+                        body = message.body
+                        if isinstance(body, Control) or all(
+                            not isinstance(part, ContentPart) or part.kind in _non_artifact_kinds
+                            for part in body.parts
+                        ):
+                            attachments_by_id[mid] = ()
+                missing = tuple(dict.fromkeys(mid for mid in identities if mid not in attachments_by_id))
+                need_keep = keep_attachments is None
+                if missing or need_keep:
+                    def _fetch_attachments() -> tuple[dict[str, tuple[Any, ...]], tuple[Any, ...] | None]:
+                        batch = tuple(dict.fromkeys((*missing, *(keep_input_ids if need_keep else ()))))
+                        if batch:
+                            _ = reader.attachments_for(batch)
+                        fetched = {mid: reader.attachments(mid) for mid in missing}
+                        keep_refs = reader.attachments_for(keep_input_ids) if need_keep else None
+                        return fetched, keep_refs
+
+                    fetched_map, fetched_keep = await run_file_io(_fetch_attachments)
+                    attachments_by_id.update(fetched_map)
+                    if fetched_keep is not None:
+                        keep_attachments = fetched_keep
+                primed_initial_attachments = True
+                refs = tuple(ref for mid in identities for ref in attachments_by_id[mid])
                 if refs:
-                    current = await run_file_io(lambda: reader.attachments_for(keep_input_ids))
+                    assert keep_attachments is not None
                     artifacts = await model_content.load_artifacts(
                         artifact_reader, refs,
                         accepts_images="image" in model.descriptor.capabilities.input_modalities,
-                        current_artifact_ids=frozenset(ref.artifact_id for ref in current),
+                        current_artifact_ids=frozenset(ref.artifact_id for ref in keep_attachments),
                     )
+                else:
+                    artifacts = {}
             check()
             mark("materials.end")
             return {**result, "system_prompt": "\n\n".join(
@@ -367,6 +403,7 @@ class RequestHistory:
         self.summary_indexes = context.summary_indexes
         self.settled_prefixes = context.settled_prefixes
         self.reminder_content = context.reminder_content
+        self.live_context_sha256 = context.live_context_sha256
 
     def _view(self, snapshot: Sequence[Message]) -> Sequence[Message]:
         return own_messages(snapshot, self._source) if self._own else visible_messages(snapshot, self._source)

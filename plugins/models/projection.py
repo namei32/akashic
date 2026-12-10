@@ -112,6 +112,8 @@ def response_facts(
     *,
     reminder: str | None = None,
     reminder_input_id: str | None = None,
+    live_context_sha256: str | None = None,
+    live_context_input_id: str | None = None,
     wire_tool_calls: Mapping[str, Mapping[str, object]] = {},
     content_refs: tuple[tuple[str, int], ...] = (),
     content_transformed: bool = False,
@@ -127,6 +129,8 @@ def response_facts(
     continuation = response.continuation
     if reminder_input_id is not None and reminder is None:
         raise ValueError("reminder Input 只能标记实际保存的 reminder")
+    if (live_context_sha256 is None) != (live_context_input_id is None):
+        raise ValueError("实时上下文摘要与 Input 身份必须同时提供")
     facts: dict[str, object] = {
         "call_record_id": response.call_record_id,
         "tool_ids": {
@@ -156,6 +160,12 @@ def response_facts(
         assert reminder is not None
         facts["reminder_input_id"] = reminder_input_id
         facts["reminder_sha256"] = hashlib.sha256(reminder.encode("utf-8")).hexdigest()
+    if live_context_sha256 is not None:
+        assert live_context_input_id is not None
+        if not live_context_input_id or _SHA256_HEX.fullmatch(live_context_sha256) is None:
+            raise ValueError("实时上下文身份无效")
+        facts["live_context_input_id"] = live_context_input_id
+        facts["live_context_sha256"] = live_context_sha256
     return ContentPart("model.facts", facts)
 
 
@@ -182,9 +192,24 @@ def check_facts(part: ContentPart) -> ContentReferences:
     old_fields = {"call_record_id", "tool_ids", "thinking", "continuation"}
     new_fields = old_fields | {"wire_tool_calls", "reminder"}
     reminder_identity_fields = {"reminder_input_id", "reminder_sha256"}
-    optional_fields = {"content_refs", "content_transformed", "generation_rejection", "replay"}
+    optional_fields = {
+        "content_refs", "content_transformed", "generation_rejection", "replay",
+        "live_context_input_id", "live_context_sha256",
+    }
     if set(value) - optional_fields not in (old_fields, new_fields, new_fields | reminder_identity_fields):
         raise ValueError("model.facts 字段无效")
+    if ("live_context_input_id" in value) != ("live_context_sha256" in value):
+        raise ValueError("实时上下文身份必须成对记录")
+    if "live_context_sha256" in value:
+        live_input = value["live_context_input_id"]
+        live_digest = value["live_context_sha256"]
+        if (
+            not isinstance(live_input, str)
+            or not live_input
+            or not isinstance(live_digest, str)
+            or _SHA256_HEX.fullmatch(live_digest) is None
+        ):
+            raise ValueError("实时上下文身份无效")
     if "generation_rejection" in value and value["generation_rejection"] not in ("length", "malformed_function_call"):
         raise ValueError("模型生成拒绝类型无效")
     if not isinstance(value["call_record_id"], str) or not value["call_record_id"]:
@@ -309,6 +334,24 @@ class MessageProjection:
         self._facts: dict[str, tuple[Message, Mapping[str, Any] | None]] = {}
         self._view: _RenderView | None = None
         self._fold: _Fold | None = None
+        self._live_context_row: tuple[str, Mapping[str, Any]] | None = None
+        self._live_reminder_row: tuple[str, Mapping[str, Any]] | None = None
+
+    def _frozen_live_context(self, text: str) -> Mapping[str, Any]:
+        saved = self._live_context_row
+        if saved is not None and saved[0] == text:
+            return saved[1]
+        frozen = cast(Mapping[str, Any], freeze_json({"role": "user", "content": text}))
+        self._live_context_row = (text, frozen)
+        return frozen
+
+    def _frozen_live_reminder(self, text: str) -> Mapping[str, Any]:
+        saved = self._live_reminder_row
+        if saved is not None and saved[0] == text:
+            return saved[1]
+        frozen = cast(Mapping[str, Any], freeze_json({"role": "user", "content": text}))
+        self._live_reminder_row = (text, frozen)
+        return frozen
 
     @property
     def context_window(self) -> int | None:
@@ -342,6 +385,8 @@ class MessageProjection:
         *,
         reminder: str | None = None,
         reminder_input_id: str | None = None,
+        live_context_sha256: str | None = None,
+        live_context_input_id: str | None = None,
         actual_calls: Sequence[ToolCall | ContentPart] | None = None,
         content_refs: tuple[tuple[str, int], ...] = (),
         content_transformed: bool = False,
@@ -372,6 +417,8 @@ class MessageProjection:
             call_indices,
             reminder=reminder,
             reminder_input_id=reminder_input_id,
+            live_context_sha256=live_context_sha256,
+            live_context_input_id=live_context_input_id,
             wire_tool_calls=wire,
             content_refs=content_refs,
             content_transformed=content_transformed,
@@ -438,10 +485,28 @@ class MessageProjection:
         continuation_summary = fold.cont_summary
         continuation_seq = fold.cont_seq
         continuation_transformed = fold.cont_transformed
+        current_reminder_sha256 = None if current_reminder_identity is None else current_reminder_identity[1]
+        live_context_sha256 = (
+            None
+            if current_context is None
+            else hashlib.sha256(current_context.encode("utf-8")).hexdigest()
+        )
+        # 实时材料不进重放事实：仅在同一 Input、同一提醒载体与相同摘要下才证明前缀未变而续接 opaque 状态；
+        # 规则增删改或进入下一轮 Input 时立即清空 continuation。
+        live_context_mismatch = (
+            (live_context_sha256 is not None or fold.cont_live_sha256 is not None)
+            and (
+                live_context_sha256 is None
+                or latest_input is None
+                or fold.cont_live_sha256 != live_context_sha256
+                or fold.cont_live_input_id != latest_input
+                or fold.cont_reminder_sha256 != current_reminder_sha256
+            )
+        )
         # 摘要明确开启新请求；原 opaque 保存在日志，只续接同一摘要后的响应。
         # 换模型、思考强度或注册表版本后 binding 不同：opaque 只属于原 binding，
         # 按当前完整消息投影开始请求，不把用户的切换变成会话故障。
-        if fresh or continuation_transformed or summary_reference is not None and (
+        if fresh or continuation_transformed or live_context_mismatch or summary_reference is not None and (
             continuation_summary != summary_reference or continuation_seq <= after_seq
         ) or continuation is not None and continuation.binding_id != self._model.descriptor.binding_id:
             continuation = None
@@ -559,14 +624,14 @@ class MessageProjection:
         if current_context is not None and context_unit is not None:
             position = 1 if current_reminder_identity is not None else len(context_unit.rows)
             unit_rows = context_unit.rows
-            live.append({"role": "user", "content": current_context})
+            live.append(self._frozen_live_context(current_context))
             groups[context_unit.index] = (*unit_rows[:position], live[-1], *unit_rows[position:])
         rows = list(chain.from_iterable(groups))
         if current_reminder is not None and current_reminder_identity not in view.reminders:
-            live.append({"role": "user", "content": current_reminder})
+            live.append(self._frozen_live_reminder(current_reminder))
             rows.append(live[-1])
         if current_context is not None and context_unit is None:
-            live.append({"role": "user", "content": current_context})
+            live.append(self._frozen_live_context(current_context))
             rows.append(live[-1])
         view.count = len(messages)
         injected = tuple(index for index, row in enumerate(rows) if any(row is item for item in live))
@@ -924,6 +989,9 @@ class MessageProjection:
         body = message.body
         if isinstance(body, Control) and body.action == "abandon" and message.source == self._source:
             fold.continuation = None
+            fold.cont_live_input_id = None
+            fold.cont_live_sha256 = None
+            fold.cont_reminder_sha256 = None
         if isinstance(body, ToolResult):
             # 已放弃调用的结算回执仍要配对渲染；call/result 邻接关系不能断。
             if body.call_ref in fold.results:
@@ -995,6 +1063,9 @@ class MessageProjection:
             fold.continuation = message_continuation
             fold.cont_transformed = value.get("content_transformed", False)
             fold.cont_seq = message.seq
+            fold.cont_live_input_id = cast(str | None, value.get("live_context_input_id"))
+            fold.cont_live_sha256 = cast(str | None, value.get("live_context_sha256"))
+            fold.cont_reminder_sha256 = cast(str | None, value.get("reminder_sha256"))
             summaries = [
                 part for part in body.parts
                 if isinstance(part, ContentPart) and part.kind == "context.summary"
@@ -1009,6 +1080,7 @@ class MessageProjection:
 _EXTERNAL_PART_KINDS = frozenset({"artifact_ref", "reply_ref"})
 # OpenAI 公开的工具名规则；不符合的名字进 tool_calls 时严格 provider 会拒绝整个请求。
 _WIRE_TOOL_NAME = re.compile(r"[a-zA-Z0-9_-]{1,64}")
+_SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 
 
 # binding_id 含进程实例和注册表版本，重启或保存任一设置都会变；这里只看调用落到哪个模型。
@@ -1033,6 +1105,7 @@ class _Fold:
         "abandoned", "abandoned_calls", "rejected", "facts", "recorded", "results",
         "receipts", "same_model_outputs", "response_metadata", "content_refs", "token_calibration",
         "continuation", "cont_summary", "cont_seq", "cont_transformed",
+        "cont_live_input_id", "cont_live_sha256", "cont_reminder_sha256",
     )
 
     def __init__(self) -> None:
@@ -1055,6 +1128,9 @@ class _Fold:
         self.cont_summary: str | None = None
         self.cont_seq = -1
         self.cont_transformed = False
+        self.cont_live_input_id: str | None = None
+        self.cont_live_sha256: str | None = None
+        self.cont_reminder_sha256: str | None = None
 
 
 def _fold_compatible(fold: _Fold, messages: Sequence[Message]) -> bool:
