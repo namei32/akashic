@@ -103,7 +103,7 @@ class PackageInstaller:
             raise RuntimeError((err.decode(errors="replace").strip().splitlines() or ["命令失败"])[-1])
         groups = uninstalled_groups(cast(Row, json.loads(out.decode())))
         self._known = {cast(str, item["name"]) for group in groups for item in cast(list[Row], group["packages"])}
-        return {"groups": groups, "first_install": await run_file_io(self._selecting)}
+        return {"groups": groups, "first_install": await run_file_io(self._selecting, lane="bulk")}
 
     def _pending(self) -> Path:
         return Path(os.environ["AKASHIC_WORKSPACE"]) / FIRST_INSTALL_PENDING
@@ -145,30 +145,30 @@ class PackageInstaller:
             raise InstallBusy(f"正在安装 {self._claimed}，请等它结束")
         self._claimed = names[0] if len(names) == 1 else f"{names[0]} 等 {len(names)} 个包"
         try:
-            running = await run_file_io(self._running_task)
+            running = await run_file_io(self._running_task, lane="bulk")
             if running is not None:
                 raise InstallBusy(f"正在安装 {_title(running)}，请等它结束")
             if not set(names) <= self._known:
                 _ = await self.available()
             if unknown := [name for name in names if name not in self._known]:
                 raise LookupError(f"{'、'.join(unknown)} 不在可安装列表里，或已经安装")
-            pending = await run_file_io(self._settle) is not None
+            pending = await run_file_io(self._settle, lane="bulk") is not None
             started = await self._spawn(names, pending or first_install)
             if pending:
                 marker = json.dumps({"schema_version": 1, "task": started["id"]})
-                await run_file_io(lambda: self._pending().write_text(marker + "\n"))
+                await run_file_io(lambda: self._pending().write_text(marker + "\n"), lane="bulk")
             return started
         finally:
             self._claimed = None
 
     # 首装不装扩展包（只用核心）：删掉待挑选标记，引导不再出现这一步；以后仍可在插件页安装。
     async def decline(self) -> None:
-        await run_file_io(lambda: self._pending().unlink(missing_ok=True))
+        await run_file_io(lambda: self._pending().unlink(missing_ok=True), lane="bulk")
 
     async def _spawn(self, names: list[str], first: bool) -> Row:
         task_id = f"{time.time_ns():020d}"
         base = self._dir() / task_id
-        await run_file_io(lambda: base.parent.mkdir(parents=True, exist_ok=True))
+        await run_file_io(lambda: base.parent.mkdir(parents=True, exist_ok=True), lane="bulk")
         wrapper = ["sh", "-c", _WRAPPER, f"{base}.exit", *pkg_command("install", *names, "--timeout", str(PKG_WAIT))]
         with open(f"{base}.log", "wb") as log:
             process = await asyncio.create_subprocess_exec(
@@ -176,12 +176,12 @@ class PackageInstaller:
         # 寿命按包数放宽：pkg 逐包在线等待终态，一次装全套时总时长远超单包。
         record: Row = {"id": task_id, "names": names, "pid": process.pid, "started_at": time.time(),
                        "lifetime": INSTALL_TIMEOUT * len(names), "first_install": first}
-        await run_file_io(lambda: Path(f"{base}.json").write_text(json.dumps(record)))
+        await run_file_io(lambda: Path(f"{base}.json").write_text(json.dumps(record)), lane="bulk")
         watcher = asyncio.create_task(self._watch(task_id, process, cast(float, record["lifetime"])))
         self._watchers.add(watcher)
         watcher.add_done_callback(self._watchers.discard)
-        await run_file_io(self._prune)
-        return await run_file_io(lambda: self._snapshot(record))
+        await run_file_io(self._prune, lane="bulk")
+        return await run_file_io(lambda: self._snapshot(record), lane="bulk")
 
     # 只有持有 Process 的这一代在超时时杀进程组（进程未被回收，PID 不会被复用）；本代被换掉（取消）时
     # 不动正在装的进程，状态仍可由新一代从磁盘读到。
@@ -189,9 +189,9 @@ class PackageInstaller:
         try:
             _ = await asyncio.wait_for(process.wait(), lifetime)
         except TimeoutError:
-            await run_file_io(lambda: self._expire(task_id, process.pid))
+            await run_file_io(lambda: self._expire(task_id, process.pid), lane="bulk")
             _ = await process.wait()
-        _ = await run_file_io(self._settle)
+        _ = await run_file_io(self._settle, lane="bulk")
 
     def _expire(self, task_id: str, pid: int) -> None:
         exit_file = self._dir() / f"{task_id}.exit"
@@ -241,7 +241,7 @@ class PackageInstaller:
             _ = self._settle()
             record = self._latest() if self._dir().is_dir() else None
             return {"task": None if record is None else self._snapshot(record)}
-        return await run_file_io(read)
+        return await run_file_io(read, lane="bulk")
 
     # 新手引导"选择功能"一步的状态：还没挑选、或首装挑的包还在装，都算未完成；进度给一句人话。
     async def onboarding_status(self) -> Row:
@@ -255,7 +255,7 @@ class PackageInstaller:
             note = f"正在安装（{cast(int, progress['done']) + 1}/{progress['total']}）{progress['current']}" if running and progress else ""
             return {"enabled": True, "ready": not pending and not running, "blocked": False, "running": running,
                     "reason": "挑选要安装的功能" if pending else note}
-        return await run_file_io(read)
+        return await run_file_io(read, lane="bulk")
 
 
 # 任务记录里的包名：#2219 的单包记录只有 name。

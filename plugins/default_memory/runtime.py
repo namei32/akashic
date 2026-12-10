@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 import json
 from collections.abc import Mapping, Sequence, Callable, Awaitable
 from datetime import UTC, datetime
@@ -12,7 +13,7 @@ from plugins.ledger.contract import Input, Message, MessageCatalog, is_user_inpu
 from plugins.models.contract import ChatModels, Embeddings, ModelError
 from plugins.turn_projection.contract import TurnProjection
 from .io import run_io
-from .learning import collect, extract, check, text
+from .learning import SessionCollectCache, collect, extract, check, text
 from .micro_batch import apply_batch_coverage, make_batch_source, plan_batches
 from .retrieval import normalized, retrieve
 from .schema import Draft, Source, Kind, Fact, Retraction
@@ -63,6 +64,7 @@ class Runtime:
         self.buffered_turns = 0
         self.next_flush_delay: float | None = None
         self._batch_members: dict[str, tuple[Source, ...]] = {}
+        self._collect_cache: SessionCollectCache = OrderedDict()
         self.history_ready: Callable[[], bool] = lambda: False
         self.checkpoint_sources: Callable[[Sequence[Source], Mapping[str, int]], Awaitable[tuple[Source, ...]]] | None = None
         self.queries = Queries(store, scopes, models, self.vectors, max_chars=max_chars,
@@ -91,8 +93,10 @@ class Runtime:
         class Routes:
             def route(self, session_id: str):
                 return routes[session_id]
-        turns = await run_io(collect, self.catalog, self.projection, self.content,
-                             Routes(), self.sources, heads)
+        turns = await run_io(lambda: collect(
+            self.catalog, self.projection, self.content,
+            Routes(), self.sources, heads, cache=self._collect_cache,
+        ))
         excluded = await run_io(self.store.forgotten_evidence)
         applied = await run_io(self.store.applied_turn_users, excluded) if excluded else {}
         direct: list[Source] = []

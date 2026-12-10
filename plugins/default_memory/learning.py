@@ -1,7 +1,9 @@
 """One complete-turn pipeline for historical backfill and online learning."""
 from __future__ import annotations
 
+from collections import OrderedDict
 import json
+import threading
 from collections.abc import Mapping, Sequence
 from plugins.content.contract import Content
 from plugins.ledger.contract import ContentPart, Input, Message, MessageCatalog, Output, encode_body, json_value, is_user_input
@@ -20,19 +22,48 @@ def text(message: Message) -> str:
                    if isinstance(p, ContentPart) and p.kind == "text" and isinstance(p.value, str))
 
 
+_COLLECT_CACHE_LIMIT = 2048
+_collect_cache_lock = threading.Lock()
+SessionCollectCache = OrderedDict[
+    str,
+    tuple[tuple[int, str | None, str, tuple[str, ...]], tuple[Source, ...]],
+]
+
+
 def collect(catalog: MessageCatalog, projection: TurnProjection, content: Content,
             scopes: MemoryScopes, sources: Sequence[str],
-            heads: Mapping[str, int]) -> tuple[Source, ...]:
+            heads: Mapping[str, int], *,
+            cache: SessionCollectCache | None = None) -> tuple[Source, ...]:
     """No message writer; excluded sessions are rejected before reading bodies."""
     found: list[Source] = []
+    source_set = set(sources)
+    source_key = tuple(sorted(source_set))
     for session_id, head in heads.items():
         if catalog.attributes(session_id).learning != "eligible":
+            if cache is not None:
+                with _collect_cache_lock:
+                    cache.pop(session_id, None)
             continue
         graph = scopes.route(session_id).write
         if graph is None:
+            if cache is not None:
+                with _collect_cache_lock:
+                    cache.pop(session_id, None)
             continue
         reader = catalog.reader(session_id)
-        for name in sorted(reader.source_names() & set(sources)):
+        stamp: tuple[int, str | None, str, tuple[str, ...]] | None = None
+        if cache is not None:
+            tail_page = reader.read_tail(through_seq=head, limit=1)
+            tail_id = tail_page.messages[-1].message_id if tail_page.messages else None
+            stamp = (head, tail_id, graph, source_key)
+            with _collect_cache_lock:
+                cached = cache.get(session_id)
+                if cached is not None and cached[0] == stamp:
+                    cache.move_to_end(session_id)
+                    found.extend(cached[1])
+                    continue
+        session_found: list[Source] = []
+        for name in sorted(reader.source_names() & source_set):
             messages = reader.scan(tuple, through_seq=head, source=name)
             by_id = {m.message_id: m for m in messages}
             for turn in projection.project(messages, name):
@@ -54,12 +85,20 @@ def collect(catalog: MessageCatalog, projection: TurnProjection, content: Conten
                 provenance = [[m.message_id, m.session_id, m.seq, m.author, m.source,
                                m.recorded_at.isoformat(), encode_body(m.body), json_value(m.metadata)]
                               for m in (*members, *observations)]
-                found.append(Source(
+                session_found.append(Source(
                     "turn:" + ending.message_id, graph, session_id, ending.message_id,
                     ending.recorded_at.isoformat(), tuple(m.message_id for m in (*members, *observations)),
                     tuple(m.message_id for m in users), digest(provenance),
                     json.dumps(rows, ensure_ascii=False),
                 ))
+        session_sources = tuple(session_found)
+        if cache is not None and stamp is not None:
+            with _collect_cache_lock:
+                cache[session_id] = (stamp, session_sources)
+                cache.move_to_end(session_id)
+                while len(cache) > _COLLECT_CACHE_LIMIT:
+                    _ = cache.popitem(last=False)
+        found.extend(session_sources)
     return tuple(sorted(found, key=lambda s: (s.timestamp, s.session_id, s.ending_id)))
 
 
