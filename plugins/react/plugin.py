@@ -1009,11 +1009,14 @@ async def react(
             if not parts:
                 raise EmptyResponseError("模型没有产生内容或工具调用；空响应不是 quiet").exception()
             reminder = context.reminder_content(prepared)
+            live_sha256 = context.live_context_sha256(prepared) if reminder_input_id is not None else None
             parts.append(projection.facts(
                 response,
                 indices,
                 reminder=reminder,
                 reminder_input_id=reminder_input_id if reminder is not None else None,
+                live_context_sha256=live_sha256,
+                live_context_input_id=reminder_input_id if live_sha256 is not None else None,
                 actual_calls=actual_calls,
                 **({"content_refs": request.content_refs,
                     "content_transformed": request.content_transformed}

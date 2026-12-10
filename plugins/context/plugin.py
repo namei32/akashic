@@ -1,14 +1,18 @@
 from __future__ import annotations
 
+from collections import OrderedDict
+import hashlib
 import json
+import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from html import escape
-from typing import Any
+from typing import Any, cast
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from agent.plugin_composition import Context
+from core.common.frozen_json import freeze_json
 from plugins.ui.contract import hidden_part, part_display_key
 from plugins.ledger.contract import MessageSnapshot
 from plugins.models.contract import ContextModel, ModelRequest, RequestSource
@@ -111,15 +115,40 @@ def _summary_ids(snapshot: Sequence[Message], summary: Summary | None, history_a
     return covered
 
 
+_FROZEN_ROW_LIMIT = 128
+_frozen_row_memo: OrderedDict[tuple[str, str], Mapping[str, Any]] = OrderedDict()
+_frozen_row_lock = threading.Lock()
+
+
+def _frozen_text_row(role: str, content: str) -> Mapping[str, Any]:
+    """复用相同 (role, content) 的深冻结行身份，保持跨步前缀缓存命中。"""
+    key = (role, content)
+    with _frozen_row_lock:
+        cached = _frozen_row_memo.get(key)
+        if cached is not None:
+            _frozen_row_memo.move_to_end(key)
+            return cached
+    frozen = cast(Mapping[str, Any], freeze_json({"role": role, "content": content}))
+    with _frozen_row_lock:
+        existing = _frozen_row_memo.get(key)
+        if existing is not None:
+            _frozen_row_memo.move_to_end(key)
+            return existing
+        _frozen_row_memo[key] = frozen
+        while len(_frozen_row_memo) > _FROZEN_ROW_LIMIT:
+            _ = _frozen_row_memo.popitem(last=False)
+    return frozen
+
+
 # 上下文构成的逐来源拆分：System Prompt 按贡献材料、本轮材料按提醒块、工具定义按工具；历史行由投影拆好。
 def _sources(materials: Materials, summary: tuple[Mapping[str, Any], ...],
              history: tuple[RequestSource, ...], tools: Sequence[Mapping[str, Any]]) -> tuple[RequestSource, ...]:
     sections = materials.prompt_sections or ((("system_prompt", materials.system_prompt),) if materials.system_prompt else ())
-    items = [RequestSource("system", name, ({"role": "system", "content": text},)) for name, text in sections if text]
+    items = [RequestSource("system", name, (_frozen_text_row("system", text),)) for name, text in sections if text]
     if summary:
         items.append(RequestSource("injected", "历史摘要", summary))
     items.extend(history)
-    items.extend(RequestSource("injected", f"{item.owner.split('@', 1)[0] or '?'} · {item.name}", ({"role": "user", "content": item.text},))
+    items.extend(RequestSource("injected", f"{item.owner.split('@', 1)[0] or '?'} · {item.name}", (_frozen_text_row("user", item.text),))
                  for item in materials.reminders if item.text.strip())
     items.extend(RequestSource("tools", str(tool.get("function", {}).get("name") or tool.get("name") or "?"), tools=(tool,))
                  for tool in tools)
@@ -149,6 +178,12 @@ class ContextBuilder:
     def reminder_content(materials: MaterialData) -> str | None:
         """返回本次请求实际使用的可回放 reminder 正文。"""
         return ContextBuilder._reminder_content(decode_material(materials))
+
+    @staticmethod
+    def live_context_sha256(materials: MaterialData) -> str | None:
+        """返回本次请求实时材料（replay=False）的 SHA-256 摘要；不保存规则原文。"""
+        content = ContextBuilder._reminder_content(decode_material(materials), replay=False)
+        return None if content is None else hashlib.sha256(content.encode("utf-8")).hexdigest()
 
     def build(
         self,
@@ -211,13 +246,13 @@ class ContextBuilder:
             raise ValueError("历史投影不能产生 system/developer 权限")
         rows: list[Mapping[str, Any]] = []
         if decoded_materials.system_prompt:
-            rows.append({"role": "system", "content": decoded_materials.system_prompt})
+            rows.append(_frozen_text_row("system", decoded_materials.system_prompt))
         # 2. 摘要和检索是带出处的数据，不能通过文本伪装成高权限 Prompt。
         if decoded_materials.summary is not None:
             rows.append(
-                {
-                    "role": "user",
-                    "content": json.dumps(
+                _frozen_text_row(
+                    "user",
+                    json.dumps(
                         {
                             "summary": decoded_materials.summary.content,
                             "reference": decoded_materials.summary.reference,
@@ -225,21 +260,21 @@ class ContextBuilder:
                         ensure_ascii=False,
                         separators=(",", ":"),
                     ),
-                }
+                )
             )
         summary_rows = tuple(rows[1:] if decoded_materials.system_prompt else rows)
         rows.extend(rendered.messages)
         if reminder is not None and replay_reminder is None:
-            rows.append({"role": "user", "content": reminder})
+            rows.append(_frozen_text_row("user", reminder))
         if current_context is not None and projected_context is None:
             # Live materials never enter replay facts or overwrite a user Input.
-            rows.append({"role": "user", "content": current_context})
+            rows.append(_frozen_text_row("user", current_context))
         request = replace(
             rendered,
             messages=rows,
             sources=_sources(decoded_materials, summary_rows, rendered.sources, tools),
-            # Opaque provider sessions can retain rules omitted from replay facts.
-            continuation=None if current_context is not None else rendered.continuation,
+            # Opaque provider sessions only continue when render() verified carrier & digest parity.
+            continuation=None if (current_context is not None and projected_context is None) else rendered.continuation,
             tools=tools,
             system_prompt="",
             max_output_tokens=max_output_tokens,
