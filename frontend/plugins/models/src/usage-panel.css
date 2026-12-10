@@ -16,18 +16,51 @@
 .usage-metric span { color: var(--chat-faint); font-size: var(--chat-type-caption); white-space: nowrap; }
 [data-warn] { color: var(--ak-color-status-warning); }
 
-.usage-bars { display: flex; height: 44px; align-items: flex-end; gap: 2px; min-width: 0; }
-.usage-overview .usage-bars, .usage-detail .usage-bars { height: 96px; }
-.usage-bars > span { display: flex; min-width: 2px; height: 100%; flex: 1 1 0; flex-direction: column-reverse; }
-/* 逐轮柱宽封顶：轮数少时不把一根柱拉满整行；时间轴的柱按桶数平分。 */
-.usage-bars[data-turns] > span { max-width: 12px; }
-.usage-bars i { display: block; background: var(--chat-ink); opacity: 0.72; }
-.usage-bars i.soft, .usage-legend i.soft { background: var(--chat-ink); opacity: 0.22; }
-.usage-bars > span[data-hot] i { background: var(--ak-color-status-warning); opacity: 0.9; }
+.usage-chart { display: grid; gap: 6px; min-width: 0; }
+.usage-bars-wrap { display: grid; gap: 5px; min-width: 0; }
+.usage-bars-plot { position: relative; min-width: 0; }
+.usage-bars-plot[data-peak] { padding-block-start: 16px; }
+.usage-bars-guide { position: absolute; inset-inline: 0; top: 16px; border-block-start: 1px dashed var(--chat-line); pointer-events: none; }
+.usage-bars-guide span {
+  position: absolute; right: 0; bottom: 2px; color: var(--chat-faint); font-family: var(--ak-type-technical);
+  font-size: var(--chat-type-micro); font-variant-numeric: tabular-nums; line-height: 1;
+}
 
-.usage-legend { display: flex; flex-wrap: wrap; gap: 12px; color: var(--chat-faint); font-size: var(--chat-type-caption); }
-.usage-legend span { display: inline-flex; align-items: center; gap: 4px; }
+.usage-bars { display: flex; height: 44px; align-items: flex-end; gap: 2px; min-width: 0; border-block-end: 1px solid var(--chat-line); }
+.usage-overview .usage-bars, .usage-detail .usage-bars { height: 96px; gap: 3px; }
+.usage-bar-slot {
+  display: flex; min-width: 2px; height: 100%; flex: 1 1 0; align-items: flex-end; border-radius: 3px 3px 0 0;
+  transition: background-color 120ms ease;
+}
+.usage-bar-slot[data-interactive] { cursor: pointer; }
+.usage-bar-slot[data-active] { background-color: color-mix(in oklab, var(--chat-ink) 6%, transparent); }
+.usage-bar-slot:focus-visible { outline: 2px solid var(--ak-rule-focus); outline-offset: -2px; }
+/* 逐轮柱宽封顶：轮数少时不把一根柱拉满整行；时间轴的柱按桶数平分。 */
+.usage-bars[data-turns] > .usage-bar-slot { max-width: 14px; }
+.usage-bar-col {
+  display: flex; width: 100%; min-height: 3px; flex-direction: column-reverse; overflow: hidden;
+  border-radius: 2px 2px 0 0; transition: opacity 120ms ease;
+}
+.usage-overview .usage-bar-col, .usage-detail .usage-bar-col { border-radius: 3px 3px 0 0; }
+.usage-bars[data-hovering] > .usage-bar-slot:not([data-active]) .usage-bar-col { opacity: 0.42; }
+.usage-bar-empty { display: block; width: 100%; height: 2px; border-radius: 1px 1px 0 0; background: var(--chat-chip); }
+.usage-bar-empty[data-future] { opacity: 0.45; }
+.usage-bars i { display: block; min-height: 2px; flex-basis: 0; background: var(--chat-ink); opacity: 0.72; }
+.usage-bars i.soft, .usage-legend i.soft { background: var(--chat-ink); opacity: 0.22; }
+
+.usage-bars-axis {
+  position: relative; height: 1rem; color: var(--chat-faint); font-family: var(--ak-type-technical);
+  font-size: var(--chat-type-micro); font-variant-numeric: tabular-nums; line-height: 1rem;
+}
+.usage-bars-axis > span { position: absolute; top: 0; white-space: nowrap; transform: translateX(-50%); }
+.usage-bars-axis > span[data-edge="start"] { left: 0; transform: none; }
+.usage-bars-axis > span[data-edge="end"] { right: 0; transform: none; }
+
+.usage-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; color: var(--chat-faint); font-size: var(--chat-type-caption); }
+.usage-legend span { display: inline-flex; align-items: center; gap: 5px; }
 .usage-legend i { display: inline-block; width: 8px; height: 8px; border-radius: 2px; background: var(--chat-ink); opacity: 0.72; }
+.usage-readout { margin-inline-start: auto; font-variant-numeric: tabular-nums; transition: color 120ms ease; }
+.usage-readout[data-active] { color: var(--chat-ink); font-weight: 500; }
 
 .usage-context { display: grid; gap: 6px; }
 .usage-meter { height: 6px; overflow: hidden; border-radius: 3px; background: var(--chat-chip); }
@@ -100,8 +133,10 @@ button.usage-item { cursor: pointer; }
 [data-cat="system"] { --cat: var(--usage-system); } [data-cat="tools"] { --cat: var(--usage-tools); }
 [data-cat="user"] { --cat: var(--usage-user); } [data-cat="injected"] { --cat: var(--usage-injected); }
 [data-cat="assistant"] { --cat: var(--usage-assistant); } [data-cat="tool_results"] { --cat: var(--usage-tool_results); }
-.usage-bars i { background: var(--usage-miss); opacity: 1; }
+.usage-bars i, .usage-legend i { background: var(--usage-miss); opacity: 1; }
 .usage-bars i.soft, .usage-legend i.soft { background: var(--usage-hit); opacity: 1; }
+.usage-bars > .usage-bar-slot[data-hot] i { background: var(--ak-color-status-warning); opacity: 0.9; }
+.usage-bars > .usage-bar-slot[data-hot] i.soft { background: color-mix(in oklab, var(--ak-color-status-warning) 35%, transparent); }
 
 .usage-stack { display: flex; height: 8px; gap: 2px; overflow: hidden; border-radius: var(--ak-radius-xs); background: var(--chat-chip); }
 .usage-stack > span { min-width: 2px; background: var(--cat); }
