@@ -215,11 +215,21 @@ class Ui:
         return registration.effect
 
     def catalog(self) -> WebUiCatalog:
-        return build_web_ui_catalog(tuple(
+        active_entries = tuple(
             entry.web for _, entry in sorted(self._entries.items())
             if entry.web is not None and entry.initialized
             and entry.ctx.fiber.state is FiberState.ACTIVE
-        ))
+        )
+        cache_key = tuple(
+            (item.plugin_id, item.registration_uuid, item.generation_id)
+            for item in active_entries
+        )
+        cached = getattr(self, "_catalog_cache", None)
+        if cached is not None and cached[0] == cache_key:
+            return cached[1]
+        built = build_web_ui_catalog(active_entries)
+        self._catalog_cache = (cache_key, built)
+        return built
 
     def bindings(self) -> tuple[DashboardBinding, ...]:
         return tuple(

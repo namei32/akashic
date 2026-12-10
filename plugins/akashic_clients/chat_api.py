@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+from collections import OrderedDict
 import gzip
 import hashlib
 import json
 import re
 import secrets
+import threading
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import aclosing, asynccontextmanager
@@ -76,20 +78,57 @@ class WebUiProvider(Protocol):
     async def module_asset(self, plugin_id: str, sha256: str) -> str: ...
 
 
-# bootstrap 载荷按目录身份缓存(plugins/ui/plugin.py);同一载荷的 gzip 结果也缓存。
+# bootstrap 载荷按目录身份缓存(plugins/ui/plugin.py);同一载荷的 SHA-256 与 gzip 结果也缓存。
 # plugin-ui 模块同样按内容哈希(sha256 参数即内容指纹)缓存压缩结果。
 # 容量覆盖当前目录的模块数量加 bootstrap,内容更新后旧条目随即被淘汰。
-_gzip_cache: dict[str, bytes] = {}
+_GZIP_CACHE_LIMIT = 32
+_gzip_cache: OrderedDict[str, bytes] = OrderedDict()
+_gzip_lock = threading.Lock()
+_bootstrap_sha_memo: tuple[bytes, str] | None = None
+
+
+def _bootstrap_sha256(payload: bytes) -> str:
+    global _bootstrap_sha_memo
+    saved = _bootstrap_sha_memo
+    if saved is not None and saved[0] is payload:
+        return saved[1]
+    digest_hex = hashlib.sha256(payload).hexdigest()
+    _bootstrap_sha_memo = (payload, digest_hex)
+    return digest_hex
+
+
+def _gzip_cache_get(payload_sha256: str) -> bytes | None:
+    with _gzip_lock:
+        body = _gzip_cache.get(payload_sha256)
+        if body is not None:
+            _gzip_cache.move_to_end(payload_sha256)
+        return body
 
 
 def _gzip_cached(payload_sha256: str, payload: bytes) -> bytes:
-    body = _gzip_cache.get(payload_sha256)
-    if body is None:
-        body = gzip.compress(payload, compresslevel=6, mtime=0)
-        _gzip_cache[payload_sha256] = body
-        while len(_gzip_cache) > 24:
-            del _gzip_cache[next(iter(_gzip_cache))]
-    return body
+    cached = _gzip_cache_get(payload_sha256)
+    if cached is not None:
+        return cached
+    compressed = gzip.compress(payload, compresslevel=6, mtime=0)
+    with _gzip_lock:
+        existing = _gzip_cache.get(payload_sha256)
+        if existing is not None:
+            _gzip_cache.move_to_end(payload_sha256)
+            return existing
+        _gzip_cache[payload_sha256] = compressed
+        while len(_gzip_cache) > _GZIP_CACHE_LIMIT:
+            _ = _gzip_cache.popitem(last=False)
+    return compressed
+
+
+async def _gzip_body(payload_sha256: str, raw: bytes | Callable[[], bytes]) -> bytes:
+    cached = _gzip_cache_get(payload_sha256)
+    if cached is not None:
+        return cached
+    return await run_file_io(
+        lambda: _gzip_cached(payload_sha256, raw() if callable(raw) else raw),
+        lane="bulk",
+    )
 
 
 class ReadMarkUpdate(BaseModel):
@@ -250,8 +289,8 @@ def create_chat_app(
                 status_code=503,
                 detail="Web 插件界面服务暂不可用",
             ) from error
-        # 每次仍读取当前 snapshot；只有完整响应字节相同才复用浏览器缓存。
-        payload_sha256 = hashlib.sha256(payload).hexdigest()
+        # 每次仍读取当前 snapshot；同一载荷复用已算好的 SHA-256 与浏览器缓存。
+        payload_sha256 = _bootstrap_sha256(payload)
         compressed = accepts_gzip_header(request.headers.get("accept-encoding", ""))
         etag = f'"{payload_sha256}{"-gzip" if compressed else ""}"'
         headers = {
@@ -268,8 +307,8 @@ def create_chat_app(
         # 强 ETag 区分编码；固定 gzip 时间戳，让相同载荷跨进程仍得到相同字节。
         body = payload
         if compressed:
-            # 首次压缩约 35ms,排水到文件 worker,不占用事件循环;命中缓存的线程往返可忽略。
-            body = await run_file_io(lambda: _gzip_cached(payload_sha256, payload))
+            # 命中内存缓存直接在事件循环 O(1) 返回；首次压缩约 35ms 走 bulk 文件通道，不阻塞交互回合。
+            body = await _gzip_body(payload_sha256, payload)
             headers["Content-Encoding"] = "gzip"
         return Response(content=body, media_type="application/json", headers=headers)
 
@@ -294,7 +333,7 @@ def create_chat_app(
         # 模块字节以 sha256 参数为内容指纹且 immutable;接受 gzip 时送缓存的压缩变体。
         body: str | bytes = content
         if accepts_gzip_header(request.headers.get("accept-encoding", "")):
-            body = await run_file_io(lambda: _gzip_cached(sha256, content.encode("utf-8")))
+            body = await _gzip_body(sha256, lambda: content.encode("utf-8"))
             headers["Content-Encoding"] = "gzip"
         return Response(content=body, media_type="text/javascript", headers=headers)
 
@@ -480,7 +519,7 @@ def create_chat_app(
         content = str(asset["content"])
         body: str | bytes = content
         if accepts_gzip_header(request.headers.get("accept-encoding", "")):
-            body = await run_file_io(lambda: _gzip_cached(sha256, content.encode("utf-8")))
+            body = await _gzip_body(sha256, lambda: content.encode("utf-8"))
             headers["Content-Encoding"] = "gzip"
         return Response(
             content=body,
