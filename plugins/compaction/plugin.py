@@ -211,6 +211,16 @@ class Config(BaseModel):
         return SUMMARY_MODEL.check(value)
 
 
+# 本会话该来源最后一条 Input 晚于最后一条完结 Output：还有待回复的输入。只查本会话两条索引行，不扫全库。
+def _input_open(reader: MessageReader, source: str) -> bool:
+    head = reader.head()
+    latest = reader.latest_input_seq(source, through_seq=head)
+    if latest is None:
+        return False
+    finished = reader.latest_finished_output_seq(source, after_seq=-1, through_seq=head)
+    return finished is None or latest > finished
+
+
 def _idle_minutes_for(config: Config, snapshot: tuple[Message, ...]) -> int:
     if not snapshot or config.idle_trigger_minutes <= 0 or config.idle_scope == "off":
         return 0
@@ -658,7 +668,7 @@ async def apply(ctx: Context) -> None:
                 return None
             soft_due = True
         state = records()
-        parent = await run_file_io(lambda: state.head(snapshot[0].session_id))
+        parent = await run_file_io(lambda: current_head(state, snapshot[0].session_id))
         ctx_reader = ctx.require(MESSAGE_CATALOG).reader(snapshot[0].session_id)
         current_summary = materials.get("summary")
         if current_summary is not None and not isinstance(current_summary, Mapping):
@@ -1005,14 +1015,14 @@ async def apply(ctx: Context) -> None:
         if config.idle_scope == "selected" and session_id not in config.idle_sessions:
             return False
         catalog = ctx.require(MESSAGE_CATALOG)
-        if (session_id, "conversation") in await catalog.open_input_sources_async():
+        reader = catalog.reader(session_id)
+        if await run_file_io(lambda: _input_open(reader, "conversation")):
             return False
         if _session_lock_busy(session_id):
             return False
         async with hold_session_lock(session_id):
-            if (session_id, "conversation") in await catalog.open_input_sources_async():
+            if await run_file_io(lambda: _input_open(reader, "conversation")):
                 return False
-            reader = catalog.reader(session_id)
             if await reader.deleted_async():
                 return False
             tail_page = await reader.read_tail_async(limit=1)
