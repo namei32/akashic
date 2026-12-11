@@ -6,6 +6,7 @@
 
 | ID | 状态 | 主题 | 关联条款 |
 |---|---|---|---|
+| [0172](0172-summary-coverage-boundary.md) | accepted / implemented | 摘要覆盖改为边界 + 空洞（v4）；格式变更走 yoyo 迁移，不在运行时兼容旧格式 | CTX、SES-005、MIG |
 | [0171](0171-default-memory-three-tier-and-hyde-cutoff.md) | accepted | Default Memory 默认关闭 HyDE，保留时间衰减，确立 L1/L2/L3 三层正交记忆架构 | MEM、PLG |
 | [0170](0170-restore-upstream-self-deploy.md) | accepted | 恢复上游自部署入口与用户 worker，明确实例信任前提 | RUN、CAP |
 | [0169](0169-publisher-authority-is-independent.md) | accepted | 发布权独立于聊天与候选代码，固定宿主政策和已批准制品 | CAP、RUN、STA |

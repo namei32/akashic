@@ -3,9 +3,8 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping, Sequence
-from typing import cast
 
-from plugins.compaction.contract import COMPACTION_SUMMARIES, PartitionedSummary, StoredSummary, SummaryLookup
+from plugins.compaction.contract import COMPACTION_SUMMARIES, StoredSummary, SummaryLookup
 from plugins.context.contract import ContextBuilder
 from plugins.ledger.contract import Bindings, ContentPart, MessageCatalog, Output
 from .io import run_io
@@ -47,9 +46,7 @@ async def collect(catalog: MessageCatalog, bindings: Bindings, context: ContextB
             parent = None if record.parent is None else await run_io(
                 summaries.resolve, {"record_ref": record.parent, "session_id": session}, session_id=session)
             previous = set() if parent is None else await covered(parent, visiting | {record.reference})
-            delta = (cast(PartitionedSummary, record).summary_message_ids if record.version == 2
-                     else record.source_message_ids[0 if parent is None else len(parent.source_message_ids):])
-            value = previous | set(delta)
+            value = previous | set(record.summary_message_ids)
             model_inputs[record.reference] = value
             return value
         admitted: set[str] = set()
