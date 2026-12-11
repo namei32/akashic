@@ -469,9 +469,10 @@ def check_shared_contracts() -> list[str]:
                     or ast.unparse(call.func.slice) in {"Any", "object"}
                 ):
                     errors.append(f"R6: 公共合同必须明确值类型: {rel}:{call.lineno}")
+    # plugin.claim.* 是互不依赖的候选插件声明同一互斥角色的占位键，靠运行时 provide 唯一性冲突互斥。
     return errors + [f"R6: 公共合同 {name} 重复声明: {', '.join(paths)}"
             for name, paths in sorted(definitions.items())
-            if len(paths) > 1]
+            if len(paths) > 1 and not name.startswith("plugin.claim.")]
 
 
 def load_policy() -> dict[str, object]:
