@@ -98,12 +98,87 @@ function useQuery<T>(
   return { data: recent.has(key) ? recent.get(key) as T : state.data, error: "" };
 }
 
-function Bars({ items, label, turns = false }: { items: { hit: number; miss: number; title?: string; hot?: boolean }[]; label: string; turns?: boolean }) {
-  const max = Math.max(1, ...items.map((item) => item.hit + item.miss));
-  return <div className="usage-bars" role="img" aria-label={label} data-turns={turns || undefined}>
-    {items.map((item, index) => <span key={index} title={item.title} data-hot={item.hot || undefined}>
-      <i style={{ height: `${item.miss / max * 100}%` }} /><i className="soft" style={{ height: `${item.hit / max * 100}%` }} />
-    </span>)}
+interface BarItem { hit: number; miss: number; label?: string; title?: string; hot?: boolean; future?: boolean }
+interface AxisTick { label: string; pos: number }
+
+function barReadout(item: BarItem): string {
+  const total = item.hit + item.miss;
+  const head = item.label ? `${item.label} · ` : "";
+  if (total === 0) return `${head}${item.future ? "尚未到达" : "无记录"}`;
+  return `${head}${fmt(total)} · 命中 ${pct(item.hit / total)}`;
+}
+
+function dayLabel(start: Date, offset: number, total: number): string {
+  if (offset === total - 1) return "今天";
+  const date = new Date(start.getFullYear(), start.getMonth(), start.getDate() + offset);
+  return `${date.getMonth() + 1}/${date.getDate()}`;
+}
+
+function Bars({
+  items,
+  label,
+  turns = false,
+  axis,
+  peak = false,
+  active = null,
+  onActive,
+}: {
+  items: BarItem[];
+  label: string;
+  turns?: boolean;
+  axis?: AxisTick[];
+  peak?: boolean;
+  active?: number | null;
+  onActive?: (index: number | null) => void;
+}) {
+  const rawMax = Math.max(0, ...items.map((item) => item.hit + item.miss));
+  const max = Math.max(1, rawMax);
+  const showPeak = peak && rawMax > 0;
+  const interactive = Boolean(onActive);
+  const hovering = interactive && active !== null && active >= 0 && active < items.length;
+  return <div className="usage-bars-wrap">
+    <div className="usage-bars-plot" data-peak={showPeak || undefined}>
+      {showPeak ? <div className="usage-bars-guide" aria-hidden="true"><span>{fmt(rawMax)}</span></div> : null}
+      <div
+        className="usage-bars"
+        role="img"
+        aria-label={label}
+        data-turns={turns || undefined}
+        data-hovering={hovering || undefined}
+        onMouseLeave={onActive ? () => onActive(null) : undefined}
+      >
+        {items.map((item, index) => {
+          const total = item.hit + item.miss;
+          const picked = active === index;
+          return <span
+            key={index}
+            className="usage-bar-slot"
+            title={interactive ? undefined : item.title}
+            aria-label={interactive ? barReadout(item) : undefined}
+            tabIndex={interactive ? 0 : undefined}
+            data-hot={item.hot || undefined}
+            data-interactive={interactive || undefined}
+            data-active={picked || undefined}
+            onMouseEnter={onActive ? () => onActive(index) : undefined}
+            onFocus={onActive ? () => onActive(index) : undefined}
+            onBlur={onActive ? () => onActive(null) : undefined}
+            onClick={onActive ? () => onActive(picked ? null : index) : undefined}
+          >
+            {total > 0 ? <span className="usage-bar-col" style={{ height: `${total / max * 100}%` }}>
+              {item.miss > 0 ? <i style={{ flexGrow: item.miss }} /> : null}
+              {item.hit > 0 ? <i className="soft" style={{ flexGrow: item.hit }} /> : null}
+            </span> : <span className="usage-bar-empty" data-future={item.future || undefined} />}
+          </span>;
+        })}
+      </div>
+    </div>
+    {axis?.length ? <div className="usage-bars-axis" aria-hidden="true">
+      {axis.map((tick) => <span
+        key={`${tick.pos}-${tick.label}`}
+        data-edge={tick.pos <= 0 ? "start" : tick.pos >= 1 ? "end" : undefined}
+        style={tick.pos > 0 && tick.pos < 1 ? { left: `${tick.pos * 100}%` } : undefined}
+      >{tick.label}</span>)}
+    </div> : null}
   </div>;
 }
 
@@ -168,16 +243,32 @@ function Overview({ query, days, setDays, onPick }: { query: Query; days: number
   const start = rangeStart(days);
   const { data, error } = useQuery<Insights>(query, "usage.insights", { since: start.toISOString(), limit: 6 }, "");
   const [group, setGroup] = useState<"source" | "model">("source");
+  const [hovered, setHovered] = useState<{ days: number; index: number } | null>(null);
   if (!data) return <p className="usage-note">{error || "正在读取…"}</p>;
   const total = since(data.hours, start);
   const hourly = days === 1, count = hourly ? 24 : days, step = hourly ? 3600e3 : 86400e3;
-  const buckets = Array.from({ length: count }, () => ({ hit: 0, miss: 0 }));
+  const now = Date.now();
+  const buckets = Array.from({ length: count }, (_, index) => ({
+    hit: 0,
+    miss: 0,
+    future: hourly && start.getTime() + index * step > now,
+  }));
   for (const [key, , prompt, hit] of data.hours) {
     const moment = hourDate(key);
     const index = hourly ? Math.floor((moment.getTime() - start.getTime()) / step)
       : Math.round((new Date(moment.getFullYear(), moment.getMonth(), moment.getDate()).getTime() - start.getTime()) / step);
     if (index >= 0 && index < count) { buckets[index].hit += hit; buckets[index].miss += prompt - hit; }
   }
+  const barItems: BarItem[] = buckets.map((item, index) => {
+    const label = hourly ? `${String(index).padStart(2, "0")}:00` : dayLabel(start, index, count);
+    return { ...item, label, title: `${label} · ${fmt(item.hit + item.miss)}` };
+  });
+  const axis: AxisTick[] = hourly
+    ? [{ label: "00:00", pos: 0 }, { label: "06:00", pos: 0.25 }, { label: "12:00", pos: 0.5 }, { label: "18:00", pos: 0.75 }, { label: "24:00", pos: 1 }]
+    : count === 7
+      ? [{ label: dayLabel(start, 0, count), pos: 0 }, { label: dayLabel(start, 3, count), pos: 0.5 }, { label: "今天", pos: 1 }]
+      : [{ label: dayLabel(start, 0, count), pos: 0 }, { label: dayLabel(start, 10, count), pos: 10 / (count - 1) }, { label: dayLabel(start, 20, count), pos: 20 / (count - 1) }, { label: "今天", pos: 1 }];
+  const active = hovered && hovered.days === days && hovered.index < barItems.length ? hovered.index : null;
   const groups = group === "source" ? data.sources : data.models;
   return <div className="usage-overview">
     <RangeSwitch days={days} setDays={setDays} />
@@ -187,8 +278,23 @@ function Overview({ query, days, setDays, onPick }: { query: Query; days: number
       <Metric value={String(total.calls)} label={`调用 · ${total.turns} 轮`} />
       <Metric value={String(data.total_sessions)} label="会话" />
     </div>
-    <Bars label={hourly ? "今天按小时的输入" : `近 ${days} 天按天的输入`} items={buckets.map((item, index) => ({ ...item, title: `${hourly ? `${index} 时` : `${days - 1 - index} 天前`} · ${fmt(item.hit + item.miss)}` }))} />
-    <div className="usage-legend"><span><i />未命中</span><span><i className="soft" />命中</span><span>按{hourly ? "小时" : "天"}，只画输入</span></div>
+    <div className="usage-chart">
+      <Bars
+        peak
+        axis={axis}
+        active={active}
+        onActive={(index) => setHovered(index === null ? null : { days, index })}
+        label={hourly ? "今天按小时的输入" : `近 ${days} 天按天的输入`}
+        items={barItems}
+      />
+      <div className="usage-legend">
+        <span><i />未命中</span>
+        <span><i className="soft" />命中</span>
+        <span className="usage-readout" data-active={active !== null || undefined}>
+          {active !== null ? barReadout(barItems[active]) : `按${hourly ? "小时" : "天"}，只画输入`}
+        </span>
+      </div>
+    </div>
     <Spread query={query} since={start.toISOString()} />
     <div className="usage-columns">
       <div className="usage-list">
@@ -293,9 +399,17 @@ function LatestComposition({ query, sessionId, data }: { query: Query; sessionId
 
 function SessionDetailView({ query, sessionId, context }: { query: Query; sessionId: string; context: boolean }) {
   const { data, error } = useQuery<SessionDetail>(query, "usage.session", { session_id: sessionId }, "");
+  const [hoveredTurn, setHoveredTurn] = useState<number | null>(null);
   const row = data?.session;
   if (!row) return <p className="usage-note">{error || (data ? "这个会话没有完整的用量记录。" : "正在读取…")}</p>;
   const turns = data.turns;
+  const turnItems: BarItem[] = turns.map((turn, index) => ({
+    hit: turn.hit_tokens,
+    miss: turn.prompt_tokens - turn.hit_tokens,
+    label: `第 ${index + 1} 轮`,
+    hot: turn.compacted,
+  }));
+  const activeTurn = hoveredTurn !== null && hoveredTurn < turnItems.length ? hoveredTurn : null;
   return <div className="usage-detail">
     <div><div className="usage-title">{sessionTitle(row)}</div>
       <div className="usage-note">{row.sources.map(sourceLabel).join(" · ")} · {row.model || "未知模型"}</div></div>
@@ -314,7 +428,16 @@ function SessionDetailView({ query, sessionId, context }: { query: Query; sessio
         <Metric value={String(row.totals.turns)} label={`轮 · ${row.totals.calls} 次调用`} />
         <Metric value={String(row.compactions)} label="次压缩（累计）" />
       </div>
-      <Bars turns label="逐轮输入" items={turns.map((turn) => ({ hit: turn.hit_tokens, miss: turn.prompt_tokens - turn.hit_tokens }))} />
+      <div className="usage-chart">
+        <Bars peak turns active={activeTurn} onActive={setHoveredTurn} label="逐轮输入" items={turnItems} />
+        <div className="usage-legend">
+          <span><i />未命中</span>
+          <span><i className="soft" />命中</span>
+          <span className="usage-readout" data-active={activeTurn !== null || undefined}>
+            {activeTurn !== null ? barReadout(turnItems[activeTurn]) : `共 ${turns.length} 轮，只画输入`}
+          </span>
+        </div>
+      </div>
       <LatestComposition query={query} sessionId={sessionId} data={data} />
       <div className="usage-list">
         {turns.slice().reverse().map((turn) => <div key={turn.recorded_at} className="usage-item">
