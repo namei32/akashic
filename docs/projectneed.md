@@ -1069,7 +1069,7 @@ Session 无论是否可学习，都正常持久化 Input、Control、工具调�
 
 ### TST-006 既有检查与功能证据分开
 
-既有 `tests/` 与 CI 保留，不由本次流程调整自动删除、扩展或降低断言；历史保留依据见 [正交化基线](refactor/orthogonality-test-baseline.md)。本地按改动运行相关静态检查与功能验证，完整既有检查由 CI 执行，不要求重复全套。功能是否正确不能只用单测通过证明；change-impact Gate 已退役，架构与概念评审由维护者完成，不要求 agent 概念 Gate。
+既有 `tests/` 与 CI 保留，不由本次流程调整自动删除、扩展或降低断言；历史保留依据见 [正交化基线](refactor/orthogonality-test-baseline.md)。本地按改动运行相关静态检查与功能验证，完整既有检查由 CI 执行，不要求重复全套。功能是否正确不能只用单测通过证明；change-impact Gate 已退役，架构与概念评审由维护者完成，不要求 agent 概念 Gate。依据 [0173](decisions/0173-verification-first-static-gates-and-real-probes.md)，新增自动化防线不得以 `tests/` 函数级单测形式加入，而应通过静态门禁、主仓与外置插件仓的跨仓契约校验，以及位于独立脚本入口的真实组件、真实浏览器与真实制品探针接入 CI 与定时流水线。
 
 ### TST-007 跨仓库证据绑定不可变组合
 
