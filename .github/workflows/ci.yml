@@ -163,3 +163,49 @@ jobs:
 
       - name: Verify chat reconnect scenarios
         run: CHROMIUM_PATH="$(command -v google-chrome)" node frontend/plugins/akashic_clients/chat/src/verify-reconnect.mjs
+
+  browser-probes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Restore node_modules
+        id: node-modules
+        uses: actions/cache@v4
+        with:
+          path: node_modules
+          key: node-modules-${{ runner.os }}-node22-${{ hashFiles('package-lock.json') }}
+
+      - name: Install Node dependencies
+        if: steps.node-modules.outputs.cache-hit != 'true'
+        run: npm ci
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          prune-cache: false
+          cache-dependency-glob: |
+            requirements*.txt
+            sdk/python/pyproject.toml
+
+      - name: Install Python deps and build frontend
+        run: |
+          uv venv .venv --seed --python 3.12
+          uv pip install --python .venv -r requirements-dev.txt -e sdk/python
+          npm run build
+
+      - name: Verify web_auth, onboarding and plugin_settings in Chrome
+        run: CHROMIUM_PATH="$(command -v google-chrome)" .venv/bin/python scripts/scenarios/browser_auth_settings_probe.py
