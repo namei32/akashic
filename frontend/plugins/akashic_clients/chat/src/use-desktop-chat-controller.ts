@@ -51,7 +51,7 @@ interface SessionTail {
   fetchedAt: number;
 }
 
-const SESSION_TAIL_CACHE_LIMIT = 8;
+const SESSION_TAIL_CACHE_LIMIT = 24;
 
 // 本机快照放进尾页缓存但不算新鲜：激活会话时先显示，再照常读最新尾页替换。
 function seedTailCache(): Map<string, SessionTail> {
@@ -607,6 +607,8 @@ export function useDesktopChatController() {
     sessionHeads, activeSessionId, historyLoading ? null : followAfter,
     surface === "chat", scheduleSessionsRefresh,
   );
+  const sessionStatusesRef = useRef(sessionStatuses);
+  useEffect(() => { sessionStatusesRef.current = sessionStatuses; });
   // 读取失败已由读取失败视图展示，其它错误照常进全局错误行。
   const reportHistoryError = useCallback((error: unknown) => {
     if (!(error instanceof HistoryUnavailable)) reportError(error);
@@ -1243,7 +1245,10 @@ export function useDesktopChatController() {
   }, [startNewChat]);
 
   const activateSession = useCallback((sessionId: string) => {
-    if (surface === "chat" && activeSessionRef.current === sessionId) return;
+    if (surface === "chat" && activeSessionRef.current === sessionId) {
+      clearChatRoute();
+      return;
+    }
     // 离开当前会话前同步抓拍阅读位置（此时旧会话 DOM 与滚动偏移仍完整）。
     if (activeSessionRef.current) captureSessionReading(activeSessionRef.current);
     const row = sessions.find((session) => session.key === sessionId)
@@ -1272,7 +1277,13 @@ export function useDesktopChatController() {
     olderMessagesRequestRef.current = null;
     setHistoryLoadingOlder(false);
     const cached = tailCacheRef.current.get(sessionId);
-    const cachedFresh = cached !== undefined && Date.now() - cached.fetchedAt < SESSION_TAIL_FRESH_MS;
+    const headUnchanged = cached !== undefined
+      && cached.fetchedAt > 0
+      && row?.head_seq !== undefined
+      && row.head_seq >= 0
+      && row.head_seq === cached.throughSeq
+      && !sessionStatusesRef.current.get(sessionId);
+    const cachedFresh = cached !== undefined && (Date.now() - cached.fetchedAt < SESSION_TAIL_FRESH_MS || headUnchanged);
     setFollowAfter(cached?.throughSeq ?? null);
     replyActivitiesRef.current = [];
     setReplyActivities([]);
@@ -1303,6 +1314,21 @@ export function useDesktopChatController() {
     setRequestedSessionId("");
     activateSession(requestedSessionId);
   }, [activateSession, chatReady, requestedSessionId]);
+
+  // 通知点击或浏览器前进后退通过 URL ?session= + popstate 触发同页切会话，避免整页重建与 WS 重连。
+  useEffect(() => {
+    const onPopState = () => {
+      const params = new URLSearchParams(window.location.search);
+      setSurface(params.get("surface") === "runtime" ? "runtime" : "chat");
+      const requested = params.get("session")?.trim();
+      if (requested) {
+        prefetchSessionTail(requested);
+        setRequestedSessionId(requested);
+      }
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, [prefetchSessionTail]);
 
   /** 软删只移除目录呈现；撤销窗口内可经 undelete 恢复，超窗后 UI 不再提供恢复入口。 */
   const deleteSession = useCallback(async (sessionId: string, title: string) => {
