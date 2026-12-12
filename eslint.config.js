@@ -10,7 +10,7 @@ export default tseslint.config(
   js.configs.recommended,
   ...tseslint.configs.recommended,
   {
-    files: ["frontend/plugins/ui/dashboard/src/**/*.{ts,tsx}", "frontend/plugins/akashic_clients/chat/src/**/*.{ts,tsx}", "plugins/**/*.ts", "types/**/*.d.ts"],
+    files: ["frontend/plugins/**/src/**/*.{ts,tsx}", "packages/*/src/**/*.{ts,tsx}", "types/**/*.d.ts"],
     languageOptions: {
       ecmaVersion: 2021,
       globals: globals.browser,
@@ -27,12 +27,18 @@ export default tseslint.config(
       "react-hooks/set-state-in-effect": "off",
       "@typescript-eslint/triple-slash-reference": "off",
       "@typescript-eslint/no-explicit-any": "error",
+      "@typescript-eslint/no-unused-vars": ["error", { "ignoreRestSiblings": true, "argsIgnorePattern": "^_" }],
+      // 项目未使用 React Compiler；关闭 react-hooks v7 的 React Compiler 专属规则，保留 classic hooks 检查。
+      "react-hooks/refs": "off",
+      "react-hooks/immutability": "off",
+      "react-hooks/preserve-manual-memoization": "off",
+      "react-hooks/use-memo": "off",
+      "react-hooks/purity": "off",
     },
   },
   {
     files: ["frontend/plugins/akashic_clients/chat/src/components/ai-elements/**/*.{ts,tsx}"],
     rules: {
-      "react-hooks/refs": "off",
       "react-hooks/static-components": "off",
       "@typescript-eslint/no-unused-vars": "off",
     },
