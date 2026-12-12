@@ -10,7 +10,7 @@
     "bootstrap",
     "core",
     "infra",
-    "plugins/ledger",
+    "plugins",
     "scripts/akashic_release"
   ],
   "exclude": [
