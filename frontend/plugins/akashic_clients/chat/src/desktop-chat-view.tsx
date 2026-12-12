@@ -7,6 +7,7 @@ import {
   ConversationContent,
   ConversationEmptyState,
 } from "@/components/ai-elements/conversation";
+import { useIsCompactLayout } from "./chat-layout";
 import { DesktopAutoScroll, ComposerPageKeys, NarrowReadingChrome, ReadingReturnButton, SessionReadingMemory, ToggleKeepsPlace, TurnRail, useSessionScrollSettled } from "./desktop-auto-scroll";
 import { ComposerStatsLine } from "./composer-stats-line";
 import { ThinkingPlaceholder } from "./thinking-placeholder";
@@ -19,7 +20,7 @@ import { ThreadFind, useThreadFind } from "./thread-find";
 import { MessageSelectionLayer } from "./message-selection";
 import { CompactNavigation } from "./compact-navigation";
 import { NewChatScope } from "./new-chat-scope";
-import { DesktopSidebar } from "./desktop-sidebar";
+import { CompactSidebarShortcuts, DesktopSidebar } from "./desktop-sidebar";
 import { SidebarPanelHost } from "./sidebar-panels";
 import { useSidebarRail } from "./use-sidebar-rail";
 import type { DesktopChatController } from "./use-desktop-chat-controller";
@@ -52,6 +53,7 @@ export function DesktopChatView({ controller }: DesktopChatViewProps) {
   const composerApi = useRef<ComposerApi | null>(null);
   const shellRef = useRef<HTMLDivElement | null>(null);
   const rail = useSidebarRail(shellRef);
+  const isCompact = useIsCompactLayout();
   // 空输入框按 ↑ 取回的上一条提问。
   const lastInput = useMemo(() => lastUserInput(controller.timelineMessages), [controller.timelineMessages]);
   // 改一改再问：原文接在已有草稿之后，不覆盖用户正在写的内容。
@@ -144,7 +146,7 @@ export function DesktopChatView({ controller }: DesktopChatViewProps) {
   return (
     <main className="chat-shell">
       <div className="chat-shell-body" ref={shellRef} style={rail.style}>
-        <DesktopSidebar
+        {isCompact ? <CompactSidebarShortcuts groups={navigationGroups} onNewChat={startNewChat} /> : <DesktopSidebar
             surface={surface} sessions={sidebarSessions}
             activeSessionId={activeSessionId} pendingSessionId={pendingSessionId} chatReady={chatReady}
             groups={navigationGroups} navigationPins={controller.navigationPins} destination={controller.destination} onSelectSession={activateSession}
@@ -154,7 +156,7 @@ export function DesktopChatView({ controller }: DesktopChatViewProps) {
             restorePending={deletedNotice !== null && restoringSessionIds.has(deletedNotice.key)}
             onRestoreSession={(key) => { void restoreSession(key); }} onDismissDeletedNotice={dismissDeletedNotice}
             onRenameSession={renameSession}
-          />
+          />}
         {/* 面板外框挂在侧栏之外：手机上侧栏随导航抽屉卸载，面板仍要留着；短值随一轮回答结束重读。 */}
         <SidebarPanelHost sessionId={activeSessionId || undefined} refreshToken={generating ? "busy" : "idle"} />
 

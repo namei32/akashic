@@ -28,10 +28,20 @@ export function CompactNavigation(props: DesktopSidebarProps) {
   const actionAfterClose = useRef<(() => void) | null>(null);
   const panelAlert = useSidebarPanelAlert();
   const navigationGroups = props.groups;
+  const { onSelectSession, onPrefetchSession, destination } = props;
+  const destinationOpen = destination?.open;
   const closeThen = useCallback((action: () => void) => {
     setOpen(false);
     action();
   }, []);
+  const deferAfterClose = useCallback((action: () => void) => {
+    setOpen(false);
+    window.requestAnimationFrame(action);
+  }, []);
+  const selectSession = useCallback((sessionId: string) => {
+    onPrefetchSession?.(sessionId);
+    deferAfterClose(() => onSelectSession(sessionId));
+  }, [deferAfterClose, onPrefetchSession, onSelectSession]);
   // 抽屉关完（焦点回到打开按钮）再执行：插件面板、功能设置这类压在页面上的层要等模态遮罩撤掉才能点。
   const afterClose = useCallback((action: () => void) => {
     actionAfterClose.current = action;
@@ -111,6 +121,7 @@ export function CompactNavigation(props: DesktopSidebarProps) {
         <DialogTitle className="sr-only">Akashic 导航</DialogTitle>
         <DesktopSidebar
           {...props}
+          compactDrawer
           groups={navigationGroups ? {
             ...navigationGroups,
             startChat: (ref) => closeThen(() => navigationGroups.startChat(ref)),
@@ -119,9 +130,15 @@ export function CompactNavigation(props: DesktopSidebarProps) {
               setOpen(false);
             },
           } : undefined}
-          destination={props.destination ? { ...props.destination, open: (sessionId) => closeThen(() => props.destination?.open(sessionId)) } : undefined}
+          destination={destination ? {
+            ...destination,
+            open: (sessionId) => {
+              if (sessionId) onPrefetchSession?.(sessionId);
+              deferAfterClose(() => destinationOpen?.(sessionId));
+            },
+          } : undefined}
           onOpenDestinationForm={(form) => afterClose(() => setDestinationForm(form))}
-          onSelectSession={(sessionId) => closeThen(() => props.onSelectSession(sessionId))}
+          onSelectSession={selectSession}
           onNewChat={() => closeThen(props.onNewChat)}
           onOpenPanels={afterClose}
           onRailAction={afterClose}

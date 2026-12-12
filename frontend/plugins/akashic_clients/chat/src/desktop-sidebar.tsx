@@ -125,6 +125,7 @@ function useRovingTabStop(sidebarRef: RefObject<HTMLElement | null>) {
     if (!navigation) return;
     let last: HTMLButtonElement | null = null;
     const sync = () => {
+      if (navigation.closest("[inert], [aria-hidden='true']")) return;
       const rows = [...navigation.querySelectorAll<HTMLButtonElement>(NAVIGATION_ROW)];
       // 搜索隐藏（hidden 属性）或正在收起（inert/aria-hidden）的行不可聚焦，不能继续持 tabindex="0"，否则列表掉出 Tab 序列。
       const usable = rows.filter(isUsableNavigationRow);
@@ -160,20 +161,31 @@ function useRovingTabStop(sidebarRef: RefObject<HTMLElement | null>) {
   }, [sidebarRef]);
 }
 
-// 大目录分批挂载最近会话：首批立即渲染，其余逐个宏任务补齐，启动不再一次同步挂载上千行（#1563）。
-// 补齐一次就不再回退：搜索（靠 hidden 收窄，要求全部行已挂载）与 End 键都会立即补齐。
+// 大目录分批挂载最近会话：桌面首批立即渲染并逐批补齐，紧凑抽屉首批仅挂 2 屏行数并按需（滚动触底、搜索、End 键）补齐，避免后台定时挂载碰撞切换。
 const FIRST_SESSION_ROWS = 120;
 const SESSION_ROW_BATCH = 200;
-function useProgressiveRows(total: number, searching: boolean): { count: number; completeNow: () => void } {
-  const [mounted, setMounted] = useState(FIRST_SESSION_ROWS);
+const COMPACT_FIRST_SESSION_ROWS = 28;
+const COMPACT_SESSION_ROW_BATCH = 64;
+
+function useProgressiveRows(
+  total: number,
+  searching: boolean,
+  compactDrawer = false,
+): { count: number; completeNow: () => void; loadMore: () => void } {
+  const initial = compactDrawer ? COMPACT_FIRST_SESSION_ROWS : FIRST_SESSION_ROWS;
+  const batch = compactDrawer ? COMPACT_SESSION_ROW_BATCH : SESSION_ROW_BATCH;
+  const [mounted, setMounted] = useState(initial);
   if (searching && Number.isFinite(mounted)) setMounted(Number.POSITIVE_INFINITY);
   useEffect(() => {
-    if (mounted >= total) return;
-    const timer = window.setTimeout(() => setMounted((count) => count + SESSION_ROW_BATCH), 30);
+    if (compactDrawer || mounted >= total) return;
+    const timer = window.setTimeout(() => setMounted((count) => count + batch), 30);
     return () => window.clearTimeout(timer);
-  }, [mounted, total]);
+  }, [batch, compactDrawer, mounted, total]);
   const completeNow = useCallback(() => setMounted(Number.POSITIVE_INFINITY), []);
-  return { count: searching ? total : Math.min(mounted, total), completeNow };
+  const loadMore = useCallback(() => {
+    setMounted((count) => (count >= total ? count : count + batch));
+  }, [batch, total]);
+  return { count: searching ? total : Math.min(mounted, total), completeNow, loadMore };
 }
 
 // 焦点在行上时 ↑↓ 逐行、Home/End 到首末行，从第一行再按 ↑ 回到搜索框。
@@ -363,6 +375,57 @@ export interface DesktopSidebarProps {
   onOpenPanels?: (open: () => void) => void;
   /** 手机抽屉里点底部动作（如功能设置）：抽屉先关再执行。抽屉是模态框，开着时 body 不接收指针，压在上面的设置页点不动。 */
   onRailAction?: (activate: () => void) => void;
+  /** 紧凑导航抽屉挂载：首帧仅挂载少量会话行，其余按滚动触底、搜索或 End 键按需补齐。 */
+  compactDrawer?: boolean;
+}
+
+function useShortcutsDialogFocus() {
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  // 面板没有固定触发按钮（输入框里按快捷键也能打开）：打开前记下焦点与光标，关闭后放回原处接着写。
+  const shortcutsReturn = useRef<{ element: HTMLElement; selection: [number, number, "forward" | "backward" | "none"] | null } | null>(null);
+  const openShortcuts = useCallback(() => {
+    const element = document.activeElement instanceof HTMLElement && document.activeElement !== document.body ? document.activeElement : null;
+    const field = element instanceof HTMLTextAreaElement || element instanceof HTMLInputElement ? element : null;
+    shortcutsReturn.current = element ? { element, selection: field && field.selectionStart !== null && field.selectionEnd !== null ? [field.selectionStart, field.selectionEnd, field.selectionDirection ?? "none"] : null } : null;
+    setShortcutsOpen(true);
+  }, []);
+  const returnShortcutsFocus = useCallback(() => {
+    const target = shortcutsReturn.current;
+    shortcutsReturn.current = null;
+    if (!target?.element.isConnected) return;
+    target.element.focus({ preventScroll: true });
+    if (target.selection && (target.element instanceof HTMLTextAreaElement || target.element instanceof HTMLInputElement)) {
+      target.element.setSelectionRange(...target.selection);
+    }
+  }, []);
+  return { shortcutsOpen, setShortcutsOpen, openShortcuts, returnShortcutsFocus };
+}
+
+/** 紧凑断点下常驻侧栏不挂载，保留零列表 DOM 的全局快捷键监听与快捷键面板。 */
+export function CompactSidebarShortcuts({ groups, onNewChat }: { groups?: DesktopSidebarGroups; onNewChat: () => void }) {
+  const { shortcutsOpen, setShortcutsOpen, openShortcuts, returnShortcutsFocus } = useShortcutsDialogFocus();
+  const newChat = useCallback(() => (groups?.active ? groups.startChat(groups.active) : onNewChat()), [groups, onNewChat]);
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!(event.metaKey || event.ctrlKey) || event.altKey || event.isComposing || !keyForChat(event)) return;
+      if (chatLayerOpen()) return;
+      const key = event.key.toLowerCase();
+      if (key === "o" && event.shiftKey) {
+        event.preventDefault();
+        newChat();
+      } else if (key === "/" && !event.shiftKey) {
+        event.preventDefault();
+        openShortcuts();
+      } else if (key === "l" && event.shiftKey) {
+        event.preventDefault();
+        cycleTheme();
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [newChat, openShortcuts]);
+
+  return <ShortcutsDialog open={shortcutsOpen} onOpenChange={setShortcutsOpen} returnFocus={returnShortcutsFocus} />;
 }
 
 /** 会话导航竖栏；底部动作由宿主 Shell 经 shell.rail-actions.v1 桥下发，主题行是 chat 域原生。 */
@@ -391,6 +454,7 @@ export const DesktopSidebar = memo(function DesktopSidebar({
   onOpenPanels,
   onRailAction,
   rail,
+  compactDrawer = false,
 }: DesktopSidebarProps) {
   const [query, setQuery] = useState("");
   // 目的地指向的会话只在顶上出现：不进置顶、分组与最近会话。
@@ -406,24 +470,7 @@ export const DesktopSidebar = memo(function DesktopSidebar({
   [destinationReload, destinationOpen, openDestinationForm]);
   const sidebarRef = useRef<HTMLElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
-  const [shortcutsOpen, setShortcutsOpen] = useState(false);
-  // 面板没有固定触发按钮（输入框里按快捷键也能打开）：打开前记下焦点与光标，关闭后放回原处接着写。
-  const shortcutsReturn = useRef<{ element: HTMLElement; selection: [number, number, "forward" | "backward" | "none"] | null } | null>(null);
-  const openShortcuts = useCallback(() => {
-    const element = document.activeElement instanceof HTMLElement && document.activeElement !== document.body ? document.activeElement : null;
-    const field = element instanceof HTMLTextAreaElement || element instanceof HTMLInputElement ? element : null;
-    shortcutsReturn.current = element ? { element, selection: field && field.selectionStart !== null && field.selectionEnd !== null ? [field.selectionStart, field.selectionEnd, field.selectionDirection ?? "none"] : null } : null;
-    setShortcutsOpen(true);
-  }, []);
-  const returnShortcutsFocus = useCallback(() => {
-    const target = shortcutsReturn.current;
-    shortcutsReturn.current = null;
-    if (!target?.element.isConnected) return;
-    target.element.focus({ preventScroll: true });
-    if (target.selection && (target.element instanceof HTMLTextAreaElement || target.element instanceof HTMLInputElement)) {
-      target.element.setSelectionRange(...target.selection);
-    }
-  }, []);
+  const { shortcutsOpen, setShortcutsOpen, openShortcuts, returnShortcutsFocus } = useShortcutsDialogFocus();
   // 新会话继承当前所在的分组；要不归属任何分组，在新会话的分组条里改。
   const newChat = useCallback(() => groups?.active ? groups.startChat(groups.active) : onNewChat(), [groups, onNewChat]);
   useSidebarShortcuts(sidebarRef, searchRef, newChat, openShortcuts);
@@ -554,7 +601,7 @@ export const DesktopSidebar = memo(function DesktopSidebar({
       && (groups?.ready !== false || !Object.values(session.scope ?? {}).some(Boolean)))
       .map((session) => sessionViews.get(session.id) ?? session),
     [sortedSessions, pinnedSessions, groupOf, sessionViews, groups?.ready]);
-  const { count: mountedRecent, completeNow: completeRecentRows } = useProgressiveRows(recentSessions.length, searching);
+  const { count: mountedRecent, completeNow: completeRecentRows, loadMore: loadMoreRecentRows } = useProgressiveRows(recentSessions.length, searching, compactDrawer);
   const focusEndRef = useRef(false);
   const completeRowsForEnd = useCallback(() => {
     if (mountedRecent >= recentSessions.length) return false;
@@ -738,7 +785,16 @@ export const DesktopSidebar = memo(function DesktopSidebar({
         </div>
       </div>
 
-      <div className="chat-sidebar__navigation" data-searching={searching || undefined} onKeyDown={(event) => moveSessionFocus(event, completeRowsForEnd)}>
+      <div
+        className="chat-sidebar__navigation"
+        data-searching={searching || undefined}
+        onScroll={(event) => {
+          if (mountedRecent >= recentSessions.length) return;
+          const el = event.currentTarget;
+          if (el.scrollHeight - el.scrollTop - el.clientHeight < 320) loadMoreRecentRows();
+        }}
+        onKeyDown={(event) => moveSessionFocus(event, completeRowsForEnd)}
+      >
       {searching && !hasMatches ? <p className="navigation-search-empty" role="status">没有匹配的会话或分组</p> : null}
       {navigationPins.error ? <div className="navigation-pins-error" role="alert">
         <span>{navigationPins.error}</span>

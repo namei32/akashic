@@ -1,3 +1,5 @@
+import { useSyncExternalStore } from "react";
+
 // 聊天的响应式断点按聊天根节点自身的宽度判断，不按窗口宽度：聊天只占外壳页面的一部分（工作台展开时更窄）。
 // 样式表读 frame 上的属性（data-chat-width 列出已满足的 max-width 断点），脚本读 chatLayout()；两边同一个来源。
 // rem 断点保留原媒体查询的语义：随用户的默认字号缩放（外壳不改 html 的字号，根节点字号就是默认字号）。
@@ -34,6 +36,10 @@ export function chatPortalRoot(): HTMLElement {
 export function subscribeChatLayout(listener: () => void): () => void {
   listeners.add(listener);
   return () => { listeners.delete(listener); };
+}
+
+export function useIsCompactLayout(): boolean {
+  return useSyncExternalStore(subscribeChatLayout, () => current.compact);
 }
 
 function toggle(frame: HTMLElement, name: string, on: boolean): void {
