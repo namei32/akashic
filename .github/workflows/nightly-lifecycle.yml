@@ -1,0 +1,60 @@
+name: Nightly Lifecycle and Recovery
+
+on:
+  schedule:
+    - cron: "0 20 * * *"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/nightly-lifecycle.yml"
+      - "scripts/scenarios/lifecycle_recovery_probe.py"
+      - "scripts/rolling_backup.py"
+      - "scripts/build_plugin_distribution.py"
+      - "scripts/pkg_fixture_repo.py"
+      - "scripts/capability_snapshot.py"
+      - "migrations/core/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lifecycle-recovery:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          prune-cache: false
+          cache-dependency-glob: |
+            requirements*.txt
+            sdk/python/pyproject.toml
+
+      - name: Install Python dependencies
+        run: |
+          uv venv .venv --seed --python 3.12
+          uv pip install --python .venv -r requirements-dev.txt -e sdk/python
+
+      - name: Run lifecycle recovery probes
+        run: .venv/bin/python scripts/scenarios/lifecycle_recovery_probe.py
+
+      - name: Build distribution artifacts smoke
+        run: .venv/bin/python scripts/build_plugin_distribution.py --output "$RUNNER_TEMP/dist-smoke"
