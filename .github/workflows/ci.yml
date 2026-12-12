@@ -209,3 +209,6 @@ jobs:
 
       - name: Verify web_auth, onboarding and plugin_settings in Chrome
         run: CHROMIUM_PATH="$(command -v google-chrome)" .venv/bin/python scripts/scenarios/browser_auth_settings_probe.py
+
+      - name: Verify chat, narrow UI and optical alignment in Chrome
+        run: CHROMIUM_PATH="$(command -v google-chrome)" node scripts/scenarios/browser_chat_visual_probe.mjs
