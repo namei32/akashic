@@ -397,6 +397,7 @@ export const ConversationSessionRow = memo(function ConversationSessionRow({ ses
         dragHandlers?.drop(session.id, rowHalf(event));
       }}
       onClick={() => onActivate(session.id)}
+      onPointerDown={() => { if (!session.unavailable) onPrefetch?.(session.id); }}
       onPointerEnter={() => { if (!session.unavailable) onPrefetch?.(session.id); }}
       onFocus={() => { if (!session.unavailable) onPrefetch?.(session.id); }}
       onDoubleClick={startRename}>
