@@ -75,6 +75,7 @@ jobs:
           .venv/bin/pytest -q -n auto tests/
           .venv/bin/python scripts/runtime_diagnostics_scenario.py
           .venv/bin/python scripts/scenarios/files_codemode_probe.py
+          .venv/bin/python scripts/scenarios/compaction_memory_probe.py
 
   frontend:
     runs-on: ubuntu-latest
