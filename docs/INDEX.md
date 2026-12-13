@@ -19,7 +19,7 @@
 
 用户当前明确指令决定本次授权范围；`projectneed.md` 定义长期语义，accepted 决策说明理由，后续勘误优先于被替代记录。代码证明现状，不能反推用户意图。发现冲突先说明当前行为、既定要求与影响，不自行挑选或改写规格。proposed 设计、历史会话与 `_handbook/` 只提供线索。
 
-历史设计中的评审模型、Gate、单测和任务表格不再定义开发流程；按 [0083](decisions/0083-short-workflow-preserves-design-intent.md) 使用当前 WORKFLOW。历史产品约束仍须按其有效决策核对。
+历史设计中的评审模型、Gate、单测和任务表格不再定义开发流程；按 [0083](decisions/0083-short-workflow-preserves-design-intent.md) 与 [0173](decisions/0173-verification-first-static-gates-and-real-probes.md) 使用当前 WORKFLOW。历史产品约束仍须按其有效决策核对。
 
 ## 2. 文档各自回答什么
 
@@ -68,7 +68,7 @@
 | Workspace、配置、迁移与数据清理 | STA、WSP、MIG → [状态地图](design/persistence-state-map.md)、[0066](decisions/0066-yoyo-current-baseline.md)、[Yoyo 手册](design/git-migration-authoring.md) | 相应状态 owner、`migrations/`、`bootstrap/init_workspace.py` |
 | 事件循环、执行资源与阻塞 | ERR、RUN → [执行边界](design/event-loop-isolation.md)、[0103 进程生命周期](decisions/0103-processes-follow-provider-lifetime.md) | 实际 owner 的调用路径与运行证据 |
 | 内存、运行诊断与可选外部监控 | PLG-015 → [本地诊断](decisions/0119-local-runtime-diagnostics.md) → [仅面向运维](decisions/0120-runtime-diagnostics-is-operations-only.md)、[接口与限制](../plugins/runtime_diagnostics/README.md) | `plugins/runtime_diagnostics/` |
-| 安全边界、benchmark | SEC、TST → [安全设计](design/security-scan-edge-cases.md)、[benchmark 诊断](spark/2026-07-30-agent-benchmark-diagnostic-loop-design.md) | 对应真实边界与隔离场景 |
+| 安全边界、benchmark | SEC、TST → [0173 验证优先与真实探针](decisions/0173-verification-first-static-gates-and-real-probes.md)、[安全设计](design/security-scan-edge-cases.md)、[benchmark 诊断](spark/2026-07-30-agent-benchmark-diagnostic-loop-design.md) | 对应真实边界与隔离场景 |
 | 新产品方向 | [路线草案](design/akashic-future-roadmap-issue-drafts.md) → 对应现行需求；草案不是实现授权 | 按已批准范围定位 |
 
 Session 与 Models 提交的故障保证见 [0099 WAL NORMAL](decisions/0099-ledger-commits-use-wal-normal.md)；工具与送达恢复仍沿原 owner 协议。
