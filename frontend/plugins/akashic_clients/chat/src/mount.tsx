@@ -68,6 +68,7 @@ export function mountChat(host: HTMLElement, link: ChatHostLink): MountedChat {
   const title = document.title;
   const frame = document.createElement("div");
   frame.className = "akashic-chat";
+  frame.dataset.popstateSession = "1";
   host.replaceChildren(frame);
   const disconnect = connectHost(link);
   const stopLayout = observeChatLayout(frame);

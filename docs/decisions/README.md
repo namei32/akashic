@@ -6,6 +6,7 @@
 
 | ID | 状态 | 主题 | 关联条款 |
 |---|---|---|---|
+| [0173](0173-verification-first-static-gates-and-real-probes.md) | accepted | 以静态门禁、跨仓契约与真实入口探针作为主要验证防线；主仓改合同默认阻断外置仓不兼容并配 Extra-Ref 联验 | TST-001～TST-008、WBK、GOV |
 | [0172](0172-summary-coverage-boundary.md) | accepted / implemented | 摘要覆盖改为边界 + 空洞（v4）；格式变更走 yoyo 迁移，不在运行时兼容旧格式 | CTX、SES-005、MIG |
 | [0171](0171-default-memory-three-tier-and-hyde-cutoff.md) | accepted | Default Memory 默认关闭 HyDE，保留时间衰减，确立 L1/L2/L3 三层正交记忆架构 | MEM、PLG |
 | [0170](0170-restore-upstream-self-deploy.md) | accepted | 恢复上游自部署入口与用户 worker，明确实例信任前提 | RUN、CAP |

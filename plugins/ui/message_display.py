@@ -47,10 +47,18 @@ async def project_message_rows(
             catalog = scopes.enter_context(ctx.borrow(MESSAGE_CATALOG))
             if catalog is None:
                 raise RuntimeError("消息展示缺少只读目录")
+            readers: dict[str, MessageReader] = {}
+            fetched: dict[tuple[str, str], Message | None] = {
+                (item.session_id, item.message_id): item for item in page.messages
+            }
             for message in page.messages:
                 if not isinstance(message.body, ToolResult):
                     continue
-                read_message = _read_before(catalog.reader(message.session_id), message)
+                session_reader = readers.get(message.session_id)
+                if session_reader is None:
+                    session_reader = catalog.reader(message.session_id)
+                    readers[message.session_id] = session_reader
+                read_message = _read_before(session_reader, message, fetched)
                 for index, part in enumerate(message.body.parts):
                     provider = result_providers.get(part.kind)
                     if provider is not None:
@@ -75,10 +83,20 @@ async def project_message_rows(
         ))
 
 
-def _read_before(reader: MessageReader, message: Message) -> Callable[[str], Awaitable[Message | None]]:
-    """把只读范围固定在同一 Session 的当前消息之前。"""
+def _read_before(
+    reader: MessageReader,
+    message: Message,
+    cache: dict[tuple[str, str], Message | None] | None = None,
+) -> Callable[[str], Awaitable[Message | None]]:
+    """把只读范围固定在同一 Session 的当前消息之前；本页已解码或已查过的消息不重复跨线程读库。"""
     async def read_message(message_id: str) -> Message | None:
-        target = await reader.read_async(lambda current: current.get(message_id))
+        key = (message.session_id, message_id)
+        if cache is not None and key in cache:
+            target = cache[key]
+        else:
+            target = await reader.read_async(lambda current: current.get(message_id))
+            if cache is not None:
+                cache[key] = target
         if target is None or target.session_id != message.session_id or target.seq >= message.seq:
             return None
         return target

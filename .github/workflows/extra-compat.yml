@@ -1,0 +1,177 @@
+name: Extra compatibility
+
+on:
+  workflow_dispatch:
+    inputs:
+      extra_ref:
+        description: akashic-plugins 分支、标签或提交（默认 main）
+        default: main
+  pull_request:
+    paths:
+      - "main.py"
+      - "agent/**"
+      - "bootstrap/**"
+      - "core/**"
+      - "infra/**"
+      - "plugins/**"
+      - "packages/**"
+      - "sdk/python/**"
+      - "scripts/plugin_boundary.py"
+      - "scripts/pkg_fixture_repo.py"
+      - "scripts/check_yoyo_migrations.py"
+      - "scripts/resolve_extra_ref.py"
+      - "plugin_boundary.toml"
+      - "pyproject.toml"
+      - "requirements*.txt"
+      - "package.json"
+      - "package-lock.json"
+      - "tsconfig.json"
+      - ".github/workflows/extra-compat.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CORE_DIR: ${{ github.workspace }}/core
+  SYNTH_DIR: ${{ github.workspace }}/synth
+
+jobs:
+  resolve-extra:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      ref: ${{ steps.resolve.outputs.ref }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Resolve Extra-Ref
+        id: resolve
+        env:
+          INPUT_REF: ${{ inputs.extra_ref }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: echo "ref=$(python3 scripts/resolve_extra_ref.py)" >> "$GITHUB_OUTPUT"
+
+  extra-python:
+    needs: resolve-extra
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out Core PR
+        uses: actions/checkout@v4
+        with:
+          path: core
+          fetch-depth: 1
+
+      - name: Check out akashic-plugins
+        uses: actions/checkout@v4
+        with:
+          repository: namei32/akashic-plugins
+          ref: ${{ needs.resolve-extra.outputs.ref }}
+          path: extra
+          fetch-depth: 1
+
+      - name: Record cross-repo combination
+        run: |
+          {
+            echo "## Core × Extra 组合"
+            echo "- Core commit: \`$(git -C "$CORE_DIR" rev-parse HEAD)\`"
+            echo "- Extra requested ref: \`${{ needs.resolve-extra.outputs.ref }}\`"
+            echo "- Extra resolved commit: \`$(git -C extra rev-parse HEAD)\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Compose Core PR and Extra plugins
+        run: python extra/scripts/extra_ci.py compose --core "$CORE_DIR" --synth "$SYNTH_DIR" --ref HEAD
+
+      - name: Run static boundary and bundled wheel checks
+        run: python extra/scripts/extra_ci.py verify --scope static --core "$CORE_DIR" --synth "$SYNTH_DIR"
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          prune-cache: false
+          cache-dependency-glob: |
+            core/requirements*.txt
+            core/sdk/python/pyproject.toml
+
+      - name: Install composed Python dependencies and run lint & tests
+        working-directory: synth
+        run: |
+          uv venv .venv --seed --python 3.12
+          printf 'opentelemetry-api<1.46\n' > "$RUNNER_TEMP/constraints.txt"
+          uv pip install --python .venv -c "$RUNNER_TEMP/constraints.txt" -r requirements-dev.txt -e sdk/python
+          req_args=()
+          for req in plugins/*/requirements.inprocess.txt; do
+            [ -s "$req" ] && req_args+=(-r "$req")
+          done
+          wheel_args=()
+          for wdir in plugins/*/wheels; do
+            [ -d "$wdir" ] && wheel_args+=(--find-links "$wdir")
+          done
+          if [ ${#req_args[@]} -gt 0 ]; then
+            uv pip install --python .venv -c "$RUNNER_TEMP/constraints.txt" "${wheel_args[@]}" "${req_args[@]}"
+          fi
+          export PATH="$SYNTH_DIR/.venv/bin:$PATH"
+          "$SYNTH_DIR/.venv/bin/python" ../extra/scripts/extra_ci.py verify --scope lint --core "$CORE_DIR" --synth "$SYNTH_DIR"
+          "$SYNTH_DIR/.venv/bin/python" ../extra/scripts/extra_ci.py verify --scope test --core "$CORE_DIR" --synth "$SYNTH_DIR"
+
+  extra-web:
+    needs: resolve-extra
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out Core PR
+        uses: actions/checkout@v4
+        with:
+          path: core
+          fetch-depth: 1
+
+      - name: Check out akashic-plugins
+        uses: actions/checkout@v4
+        with:
+          repository: namei32/akashic-plugins
+          ref: ${{ needs.resolve-extra.outputs.ref }}
+          path: extra
+          fetch-depth: 1
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Compose Core PR and Extra plugins
+        run: python extra/scripts/extra_ci.py compose --core "$CORE_DIR" --synth "$SYNTH_DIR" --ref HEAD
+
+      - name: Restore node_modules
+        id: node-modules
+        uses: actions/cache@v4
+        with:
+          path: synth/node_modules
+          key: node-modules-${{ runner.os }}-node22-${{ hashFiles('core/package-lock.json') }}
+
+      - name: Install Node dependencies
+        if: steps.node-modules.outputs.cache-hit != 'true'
+        working-directory: synth
+        run: npm ci --ignore-scripts --prefer-offline --no-audit --no-fund
+
+      - name: Verify composed frontend typecheck, contracts, and plugin build
+        working-directory: synth
+        run: |
+          npm run typecheck
+          npm run check:css-tokens
+          npm run check:motion
+          npm run build:web-plugins

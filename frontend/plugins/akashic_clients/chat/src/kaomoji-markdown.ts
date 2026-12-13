@@ -150,7 +150,6 @@ export function kaomojiLiteralExtension(source: string): Extension {
 
 function literalConstruct(source: string, contentStartOnly: boolean): TextConstruct {
   return { name: "kaomojiLiteral", tokenize(effects, ok, nok) {
-    const context = this;
     let literal = "";
     let index = 0;
     const inside: State = (code) => {
@@ -164,9 +163,9 @@ function literalConstruct(source: string, contentStartOnly: boolean): TextConstr
       return inside;
     };
     return (code) => {
-      const atContentStart = context.events.length === 0;
+      const atContentStart = this.events.length === 0;
       if (contentStartOnly && !atContentStart) return nok(code);
-      literal = staticKaomojiLiteral(source, context.now().offset, atContentStart) ?? "";
+      literal = staticKaomojiLiteral(source, this.now().offset, atContentStart) ?? "";
       if (!literal) return nok(code);
       effects.enter("data");
       return inside(code);

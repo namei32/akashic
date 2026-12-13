@@ -3,12 +3,13 @@ name = "akashic-agent"
 version = "0.1.0"
 requires-python = ">=3.12"
 
-# 只做 lint，不统一格式：F 类规则抓没用的导入/变量、未定义名、重复定义。
+# 只做缺陷 lint，不统一格式：F 抓未定义/未使用名，RUF006 抓悬挂后台任务，
+# ASYNC2 抓异步函数内的同步阻塞调用，B006/B007 抓可变默认参数与未使用循环变量。
 [tool.ruff]
 target-version = "py312"
 
 [tool.ruff.lint]
-select = ["F"]
+select = ["F", "RUF006", "ASYNC2", "B006", "B007"]
 
 [tool.ruff.lint.per-file-ignores]
 # 插件的输入门面按版本别名再导出给同包文件（X_V2 as X），本身不用这些名字。

@@ -46,14 +46,14 @@ from plugins.models.contract import (
     rejected_result_notice,
     rejected_segments,
 )
-from plugins.ui.contract import ThinkingDisplay
+from plugins.ui.contract import PartDisplayProvider, ThinkingDisplay
 
 from .store import ModelCallReader
 
 ContentRenderer = Callable[[ContentPart], Sequence[Mapping[str, Any]]]
 CallReader = Callable[[str], Mapping[str, Any]]
 ContentCheck = Callable[[ContentPart], ContentReferences]
-DisplayRenderer = Callable[[ContentPart], Mapping[str, object]]
+DisplayRenderer = PartDisplayProvider
 MODEL_DISPLAY = ServiceKey[DisplayRenderer]("message.display:model.facts")
 
 
@@ -224,7 +224,7 @@ def check_facts(part: ContentPart) -> ContentReferences:
         wire = value["wire_tool_calls"]
         if not isinstance(wire, Mapping) or set(wire) - set(ids):
             raise ValueError("wire 工具调用必须对应实际 ToolCall")
-        for index, raw in cast(Mapping[str, object], wire).items():
+        for _index, raw in cast(Mapping[str, object], wire).items():
             if not isinstance(raw, Mapping):
                 raise ValueError("wire 工具调用必须是对象")
             call = cast(Mapping[str, object], raw)

@@ -74,6 +74,7 @@ jobs:
         run: |
           .venv/bin/pytest -q -n auto tests/
           .venv/bin/python scripts/runtime_diagnostics_scenario.py
+          .venv/bin/python scripts/scenarios/files_codemode_probe.py
           .venv/bin/python scripts/scenarios/compaction_memory_probe.py
 
   frontend:
@@ -105,6 +106,9 @@ jobs:
       - name: Check motion contract
         run: npm run check:motion
 
+      - name: Run frontend lint
+        run: npm run lint
+
       - name: Run frontend typecheck
         run: npm run typecheck
 
@@ -122,15 +126,18 @@ jobs:
             requirements*.txt
             sdk/python/pyproject.toml
 
-      - name: Build and load plugin web modules
+      - name: Build frontend and load plugin web modules
         run: |
           uv venv .venv --seed --python 3.12
           uv pip install --python .venv -r requirements.txt -e sdk/python
-          npm run build:web-plugins
+          npm run build
           .venv/bin/python - <<'PY'
           from pathlib import Path
           from plugins.ui.web import resolve_web_module
 
+          assert Path("plugins/ui/static/dashboard/index.html").is_file(), "缺少 dashboard 构建产物"
+          assert Path("plugins/akashic_clients/static/chat/chat-app.js").is_file(), "缺少 chat 构建产物"
+          assert Path("plugins/akashic_clients/static/chat/chat-app.build").is_file(), "缺少 chat 构建版本文件"
           for path in sorted(Path("plugins").glob("*/web_module.js")):
               resolve_web_module(path.parent, path.name)
               print(f"Loaded {path}")
@@ -164,3 +171,52 @@ jobs:
 
       - name: Verify chat reconnect scenarios
         run: CHROMIUM_PATH="$(command -v google-chrome)" node frontend/plugins/akashic_clients/chat/src/verify-reconnect.mjs
+
+  browser-probes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Restore node_modules
+        id: node-modules
+        uses: actions/cache@v4
+        with:
+          path: node_modules
+          key: node-modules-${{ runner.os }}-node22-${{ hashFiles('package-lock.json') }}
+
+      - name: Install Node dependencies
+        if: steps.node-modules.outputs.cache-hit != 'true'
+        run: npm ci
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          prune-cache: false
+          cache-dependency-glob: |
+            requirements*.txt
+            sdk/python/pyproject.toml
+
+      - name: Install Python deps and build frontend
+        run: |
+          uv venv .venv --seed --python 3.12
+          uv pip install --python .venv -r requirements-dev.txt -e sdk/python
+          npm run build
+
+      - name: Verify web_auth, onboarding and plugin_settings in Chrome
+        run: CHROMIUM_PATH="$(command -v google-chrome)" .venv/bin/python scripts/scenarios/browser_auth_settings_probe.py
+
+      - name: Verify chat, narrow UI and optical alignment in Chrome
+        run: CHROMIUM_PATH="$(command -v google-chrome)" node scripts/scenarios/browser_chat_visual_probe.mjs
