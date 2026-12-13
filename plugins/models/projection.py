@@ -46,14 +46,14 @@ from plugins.models.contract import (
     rejected_result_notice,
     rejected_segments,
 )
-from plugins.ui.contract import ThinkingDisplay
+from plugins.ui.contract import PartDisplayProvider, ThinkingDisplay
 
 from .store import ModelCallReader
 
 ContentRenderer = Callable[[ContentPart], Sequence[Mapping[str, Any]]]
 CallReader = Callable[[str], Mapping[str, Any]]
 ContentCheck = Callable[[ContentPart], ContentReferences]
-DisplayRenderer = Callable[[ContentPart], Mapping[str, object]]
+DisplayRenderer = PartDisplayProvider
 MODEL_DISPLAY = ServiceKey[DisplayRenderer]("message.display:model.facts")
 
 
