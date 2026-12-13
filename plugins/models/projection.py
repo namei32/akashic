@@ -224,7 +224,7 @@ def check_facts(part: ContentPart) -> ContentReferences:
         wire = value["wire_tool_calls"]
         if not isinstance(wire, Mapping) or set(wire) - set(ids):
             raise ValueError("wire 工具调用必须对应实际 ToolCall")
-        for index, raw in cast(Mapping[str, object], wire).items():
+        for _index, raw in cast(Mapping[str, object], wire).items():
             if not isinstance(raw, Mapping):
                 raise ValueError("wire 工具调用必须是对象")
             call = cast(Mapping[str, object], raw)

@@ -77,10 +77,14 @@ async def run(directory: Path, port: int | None) -> dict[str, bool]:
                               or (port is not None and name == "conversation-ui"))
     provider = directory / "runtime_diagnostics"
     shutil.copytree(ROOT / "plugins/runtime_diagnostics", provider, ignore=shutil.ignore_patterns("__pycache__"))
-    subprocess.run(["git", "init", "-q", "--initial-branch=source", str(provider)], check=True)
-    subprocess.run(["git", "-C", str(provider), "add", "."], check=True)
-    subprocess.run(["git", "-C", str(provider), "-c", "user.name=Scenario", "-c", "user.email=scenario@example.invalid",
-                    "commit", "-qm", "isolated diagnostics source"], check=True)
+    await asyncio.to_thread(subprocess.run, ["git", "init", "-q", "--initial-branch=source", str(provider)], check=True)
+    await asyncio.to_thread(subprocess.run, ["git", "-C", str(provider), "add", "."], check=True)
+    await asyncio.to_thread(
+        subprocess.run,
+        ["git", "-C", str(provider), "-c", "user.name=Scenario", "-c", "user.email=scenario@example.invalid",
+         "commit", "-qm", "isolated diagnostics source"],
+        check=True,
+    )
     install_git_plugin(workspace=workspace, source=str(provider), marketplace="lab", plugins_home=home)
     probe = sources / "diagnostics_probe"
     probe.mkdir()
@@ -211,9 +215,13 @@ async def run(directory: Path, port: int | None) -> dict[str, bool]:
             old_stream = report["stream_id"]
             with (provider / "plugin.py").open("a") as file:
                 file.write("\n# isolated source update\n")
-            subprocess.run(["git", "-C", str(provider), "add", "."], check=True)
-            subprocess.run(["git", "-C", str(provider), "-c", "user.name=Scenario", "-c", "user.email=scenario@example.invalid",
-                            "commit", "-qm", "isolated update"], check=True)
+            await asyncio.to_thread(subprocess.run, ["git", "-C", str(provider), "add", "."], check=True)
+            await asyncio.to_thread(
+                subprocess.run,
+                ["git", "-C", str(provider), "-c", "user.name=Scenario", "-c", "user.email=scenario@example.invalid",
+                 "commit", "-qm", "isolated update"],
+                check=True,
+            )
             await manager.install(source=str(provider), marketplace="lab", ref_name="", sparse_paths=[], update_id="diagnostics-update")
             await manager.wait_idle()
             assert manager.read_update("diagnostics-update").state == "active"

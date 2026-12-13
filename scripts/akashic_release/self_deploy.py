@@ -189,7 +189,8 @@ async def _prepare_stop(
                 Path(current["AKASHIC_WORKLOAD_RUNTIME_DIR"]) / "controller.sock"
             ).status()
             result["controllerId"] = controller["controller_id"]
-            result["containerId"] = subprocess.check_output(
+            result["containerId"] = (await asyncio.to_thread(
+                subprocess.check_output,
                 [
                     "docker",
                     "inspect",
@@ -198,7 +199,7 @@ async def _prepare_stop(
                     current["AKASHIC_CONTAINER_NAME"],
                 ],
                 text=True,
-            ).strip()
+            )).strip()
             return result
         except Exception:
             await client.request("runtime/cancel-stop", request["stop"])

@@ -33,6 +33,10 @@ _PROGRESS = re.compile(r"^\((\d+)/(\d+)\) 正在安装 (\S+)$", re.M)
 _WRAPPER = '"$@"; code=$?; echo "$code" > "$0.tmp" && mv "$0.tmp" "$0"'
 
 
+def _open_log(path: str):
+    return open(path, "wb")
+
+
 class InstallBusy(RuntimeError):
     pass
 
@@ -170,9 +174,12 @@ class PackageInstaller:
         base = self._dir() / task_id
         await run_file_io(lambda: base.parent.mkdir(parents=True, exist_ok=True))
         wrapper = ["sh", "-c", _WRAPPER, f"{base}.exit", *pkg_command("install", *names, "--timeout", str(PKG_WAIT))]
-        with open(f"{base}.log", "wb") as log:
+        log = await run_file_io(lambda: _open_log(f"{base}.log"))
+        try:
             process = await asyncio.create_subprocess_exec(
                 *wrapper, stdin=asyncio.subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+        finally:
+            await run_file_io(log.close)
         # 寿命按包数放宽：pkg 逐包在线等待终态，一次装全套时总时长远超单包。
         record: Row = {"id": task_id, "names": names, "pid": process.pid, "started_at": time.time(),
                        "lifetime": INSTALL_TIMEOUT * len(names), "first_install": first}
