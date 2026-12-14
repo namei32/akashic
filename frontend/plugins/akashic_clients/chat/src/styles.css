@@ -1570,6 +1570,13 @@ input {
   contain-intrinsic-block-size: auto 160px;
 }
 
+.virtual-spacer {
+  flex: none;
+  width: 100%;
+  pointer-events: none;
+  overflow-anchor: none;
+}
+
 .web-message-anchor.user {
   display: grid;
   justify-items: end;

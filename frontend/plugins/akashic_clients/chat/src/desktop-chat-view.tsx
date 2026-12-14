@@ -8,12 +8,13 @@ import {
   ConversationEmptyState,
 } from "@/components/ai-elements/conversation";
 import { useIsCompactLayout } from "./chat-layout";
-import { DesktopAutoScroll, ComposerPageKeys, NarrowReadingChrome, ReadingReturnButton, SessionReadingMemory, ToggleKeepsPlace, TurnRail, useSessionScrollSettled } from "./desktop-auto-scroll";
+import { DesktopAutoScroll, ComposerPageKeys, NarrowReadingChrome, ReadingReturnButton, SessionReadingMemory, ToggleKeepsPlace, TurnRail, useSessionScrollSettled, type TurnRailItem } from "./desktop-auto-scroll";
 import { ComposerStatsLine } from "./composer-stats-line";
 import { ThinkingPlaceholder } from "./thinking-placeholder";
 import { DesktopComposer, type ComposerApi } from "./desktop-composer";
 import { onWorkbenchQuote } from "./shell-workbench";
 import { DesktopConversationMessages, DesktopTimelineMessages, messageDayKey, withoutLeadingOrphanResults } from "./desktop-conversation";
+import type { TimelineVirtualHandle } from "./use-timeline-virtual-window";
 import { ChatIdleContext } from "./message-actions";
 import { MediaGalleryViewer, ReplyActivityView } from "./message-view";
 import { MessageSquarePlus } from "lucide-react";
@@ -138,10 +139,16 @@ export function DesktopChatView({ controller }: DesktopChatViewProps) {
   const headingTitle = activeGroup ? `${activeGroup.label} / ${activeTitle}` : activeTitle;
   useDocumentTitle(activeSessionId || activeGroup ? headingTitle : "", isGeneratingChatStatus(status));
   const composerWrapRef = useRef<HTMLDivElement>(null);
+  const timelineVirtualRef = useRef<TimelineVirtualHandle | null>(null);
   useComposerClearance(composerWrapRef);
   const find = useThreadFind();
-  const findHost = useMemo(() => ({ sessionId: activeSessionId, reveal: controller.historyWindow.reveal }),
+  const findHost = useMemo(() => ({ sessionId: activeSessionId, reveal: controller.historyWindow.reveal,
+    ensureMounted: (messageId: string) => timelineVirtualRef.current?.ensureMounted(messageId) ?? false }),
     [activeSessionId, controller.historyWindow.reveal]);
+  const turnRailItems = useMemo<TurnRailItem[]>(() => [
+    ...pagedTimeline.flatMap((m) => userInput(m) && timelineText(m).trim() ? [{ id: m.id, preview: timelineText(m).trim().replace(/\s+/g, " ").slice(0, 80) }] : []),
+    ...(historyWindow ? [] : messages.flatMap((m) => m.role === "user" && m.content.trim() ? [{ id: m.id, preview: m.content.trim().replace(/\s+/g, " ").slice(0, 80) }] : [])),
+  ], [historyWindow, messages, pagedTimeline]);
   const committed = useMemo(() => new Set(timelineMessages.map((message) => message.id)), [timelineMessages]);
   const hasMessages = messages.length + timelineMessages.length + replyActivities.length > 0;
   // 读取已有会话期间就按会话版式摆放：输入区停在底部，消息到达时不从屏幕中央跳下来。
@@ -219,7 +226,7 @@ export function DesktopChatView({ controller }: DesktopChatViewProps) {
                 />
                 <ChatIdleContext.Provider value={chatIdle}>
                   <DesktopTimelineMessages messages={pagedTimeline} activities={shownActivities} replySynced={replyAvailable !== null} refresh={controller.timelineRefresh} idleRef={chatIdleRef}
-                    messageElementsRef={messageElementsRef} copiedMessageId={copiedMessageId}
+                    messageElementsRef={messageElementsRef} virtualRef={timelineVirtualRef} copiedMessageId={copiedMessageId}
                     onReply={replyTo} onEditInput={editInput} onRetry={retryTurn} onAbandon={abandonTurn} onCopied={handleCopiedMessage} onError={reportError} />
                 </ChatIdleContext.Provider>
                 {historyWindow ? <HistoryWindowEnd loading={historyWindow.loadingNewer}
@@ -247,15 +254,17 @@ export function DesktopChatView({ controller }: DesktopChatViewProps) {
           <NarrowReadingChrome />
           <ComposerPageKeys />
           <ToggleKeepsPlace />
-          {historyWindow ? null : <ReadingReturnButton generating={isGeneratingChatStatus(status)} />}
+          {historyWindow ? null : <ReadingReturnButton generating={isGeneratingChatStatus(status)} latestTurnId={turnRailItems.at(-1)?.id} virtualRef={timelineVirtualRef} />}
           {hasMessages ? <SelectionQuote onQuote={editInput} /> : null}
           {hasMessages ? <MediaGalleryViewer /> : null}
           <SessionReadingMemory sessionId={activeSessionId}
             ready={!historyLoading && shownTimeline.at(-1)?.session_id === activeSessionId
               ? `${historyWindow ? "w" : "t"}:${shownTimeline.length}:${shownTimeline[0]?.id ?? ""}` : ""}
             hasMore={shownHasMore}
-            onRevealMissing={controller.historyWindow.reveal} />
-          <TurnRail revision={`${activeSessionId}:${timelineMessages.length}:${messages.length}:${timelineMessages[0]?.id ?? ""}`} />
+            onRevealMissing={controller.historyWindow.reveal}
+            virtualRef={timelineVirtualRef} />
+          <TurnRail revision={`${activeSessionId}:${timelineMessages.length}:${messages.length}:${timelineMessages[0]?.id ?? ""}`}
+            turns={turnRailItems} virtualRef={timelineVirtualRef} />
         </Conversation>
 
         <div ref={composerWrapRef} className={`composer-wrap ${!conversationLayout ? "home" : ""}`}>
@@ -386,7 +395,7 @@ function DesktopHistoryLoader({
     const pin = pinRef.current;
     if (!scroller || !pin) return;
     const anchor = scroller.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(pin.id)}"]`);
-    if (anchor && anchor !== scroller.querySelector("[data-message-id]")) {
+    if (anchor && (anchor !== scroller.querySelector("[data-message-id]") || Boolean(scroller.querySelector('.virtual-spacer[data-edge="top"]')))) {
       scroller.scrollTop += anchor.getBoundingClientRect().top - scroller.getBoundingClientRect().top - pin.top;
       pinRef.current = null;
     }

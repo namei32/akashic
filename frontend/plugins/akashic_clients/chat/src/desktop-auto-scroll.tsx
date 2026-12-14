@@ -10,6 +10,7 @@ import { chatLayout, subscribeChatLayout } from "./chat-layout";
 import type { ReplyActivity, TimelineMessage } from "./message-timeline";
 import { useLiveReplyActivities } from "./reply-activity-store";
 import { useExitPresence } from "./presence";
+import type { TimelineVirtualHandle } from "./use-timeline-virtual-window";
 
 // 每个滚动容器对应当前锚定回合的释放函数；点击「回到底部 / 还在生成」时解除锁定。
 const turnAnchorReleasers = new WeakMap<HTMLElement, () => void>();
@@ -313,8 +314,8 @@ function holdTurnRoom(scroller: HTMLElement, content: HTMLElement): void {
 }
 
 /** 离开底部后的返回入口：生成中提示还在写；翻回历史时先回到最新一轮开头，再到底部。 */
-export function ReadingReturnButton({ generating }: { generating: boolean }) {
-  const { contentRef, isAtBottom, scrollRef, scrollToBottom } = useStickToBottomContext();
+export function ReadingReturnButton({ generating, latestTurnId, virtualRef }: { generating: boolean; latestTurnId?: string; virtualRef?: React.RefObject<TimelineVirtualHandle | null> }) {
+  const { contentRef, isAtBottom, scrollRef, scrollToBottom, stopScroll } = useStickToBottomContext();
   const [{ latestBelow, unseenBelow, anchored }, setScrollState] = useState({
     latestBelow: false,
     unseenBelow: false,
@@ -330,7 +331,9 @@ export function ReadingReturnButton({ generating }: { generating: boolean }) {
     const measure = () => {
       frame = 0;
       const start = latestTurnStart(scroller);
-      const nextLatestBelow = Boolean(start && start.getBoundingClientRect().top > scroller.getBoundingClientRect().bottom);
+      const virtualOffset = latestTurnId && start?.dataset.messageId !== latestTurnId ? virtualRef?.current?.getOffsetTop(latestTurnId) : null;
+      const nextLatestBelow = virtualOffset != null ? virtualOffset > scroller.scrollTop + scroller.clientHeight
+        : Boolean(start && start.getBoundingClientRect().top > scroller.getBoundingClientRect().bottom);
       const nextUnseenBelow = hasUnseenContentBelow(scroller, content);
       const nextAnchored = Boolean(scroller.dataset.turnAnchored);
       setScrollState((current) =>
@@ -356,7 +359,7 @@ export function ReadingReturnButton({ generating }: { generating: boolean }) {
       mutationObserver?.disconnect();
       window.cancelAnimationFrame(frame);
     };
-  }, [contentRef, generating, scrollRef]);
+  }, [contentRef, generating, latestTurnId, scrollRef, virtualRef]);
 
   const visible = !((isAtBottom && !anchored) || !unseenBelow);
   const presence = useExitPresence(visible, 180);
@@ -379,8 +382,11 @@ export function ReadingReturnButton({ generating }: { generating: boolean }) {
       if (!visible) return;
       const scroller = scrollRef.current;
       const start = scroller ? latestTurnStart(scroller) : undefined;
-      if (toTurnStart && scroller && start) {
+      if (toTurnStart && scroller && start && (!latestTurnId || start.dataset.messageId === latestTurnId)) {
         scroller.scrollTo({ top: scroller.scrollTop + offsetToReadingTop(scroller, start), behavior: "smooth" });
+      } else if (toTurnStart && scroller && latestTurnId && virtualRef?.current?.scrollToMessageId(latestTurnId, "start")) {
+        stopScroll();
+        settleAtReadingTop(scroller, latestTurnId);
       } else {
         if (scroller) turnAnchorReleasers.get(scroller)?.();
         void scrollToBottom();
@@ -481,26 +487,27 @@ export function NarrowReadingChrome() {
 
 // 视口外的消息先按估算高度占位，靠近视口才换成完整内容；一次算好的目标会随之漂移。
 // 瞬时跳到目标后逐帧复测并校正，连续两帧稳定或 12 帧后停止。
-function settleAtReadingTop(scroller: HTMLElement, anchor: HTMLElement) {
+function settleAtReadingTop(scroller: HTMLElement, target: HTMLElement | string) {
   let frames = 0;
   let stable = 0;
   const step = () => {
-    const offset = offsetToReadingTop(scroller, anchor);
-    if (Math.abs(offset) > 1) {
-      scroller.scrollTop += offset;
-      stable = 0;
-    } else stable += 1;
+    const anchor = typeof target === "string"
+      ? scroller.querySelector<HTMLElement>(`.web-message-anchor[data-message-id="${CSS.escape(target)}"]`) : target;
+    if (anchor) {
+      const offset = offsetToReadingTop(scroller, anchor);
+      if (Math.abs(offset) > 1) {
+        scroller.scrollTop += offset;
+        stable = 0;
+      } else stable += 1;
+    }
     frames += 1;
-    if (stable < 2 && frames < 12 && anchor.isConnected) window.requestAnimationFrame(step);
+    if (stable < 2 && frames < 16 && (typeof target === "string" || target.isConnected)) window.requestAnimationFrame(step);
   };
   step();
 }
 
-interface TurnSegment {
-  id: string;
-  preview: string;
-  anchor: HTMLElement;
-}
+export interface TurnRailItem { id: string; preview: string }
+interface TurnSegment extends TurnRailItem { anchor?: HTMLElement }
 
 // 提问目录只在右侧留白放得下刻度的宽屏指针设备上出现，与样式表同一条件（指针设备 + 聊天宽度至少 1200px）。
 const TURN_RAIL_POINTER = "(hover: hover) and (pointer: fine)";
@@ -523,18 +530,23 @@ function turnSegments(scroller: HTMLElement): TurnSegment[] {
     .filter((segment) => segment.id && segment.preview);
 }
 
-// 读到哪一轮：贴底时是最后一轮；否则是顶缘已越过阅读区上方三分之一的最后一轮提问。
-// 锚点在收集时取好，每个滚动帧只读几何，不再查询 DOM。
-function activeTurn(scroller: HTMLElement, segments: TurnSegment[]): string {
+// 读到哪一轮：贴底时是最后一轮；否则按虚拟偏移或已挂载锚点二分找越过阅读线的最后一轮提问。
+function activeTurn(scroller: HTMLElement, segments: readonly TurnSegment[], virtual: TimelineVirtualHandle | null): string {
+  if (!segments.length) return "";
   if (scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 2) return segments.at(-1)?.id ?? "";
-  const line = scroller.getBoundingClientRect().top + scroller.clientHeight / 3;
-  // 锚点按文档顺序排列、顶缘单调递增：二分找最后一个越过阅读线的，每帧只读 log n 次几何。
+  const scrollerTop = scroller.getBoundingClientRect().top;
+  const line = scroller.scrollTop + scroller.clientHeight / 3;
   let low = 0;
   let high = segments.length - 1;
   let found = 0;
   while (low <= high) {
     const middle = (low + high) >> 1;
-    if (segments[middle].anchor.getBoundingClientRect().top <= line) {
+    const segment = segments[middle];
+    const virtualTop = virtual?.getOffsetTop(segment.id);
+    const anchor = virtualTop == null ? (segment.anchor?.isConnected ? segment.anchor
+      : scroller.querySelector<HTMLElement>(`.web-message-anchor[data-message-id="${CSS.escape(segment.id)}"]`)) : null;
+    const top = virtualTop ?? (anchor ? anchor.getBoundingClientRect().top - scrollerTop + scroller.scrollTop : null);
+    if (top !== null && top <= line) {
       found = middle;
       low = middle + 1;
     } else high = middle - 1;
@@ -543,27 +555,27 @@ function activeTurn(scroller: HTMLElement, segments: TurnSegment[]): string {
 }
 
 /** 宽屏右侧的提问目录：每轮一道刻度，悬停或聚焦展开为提问列表，点选停到那一轮开头。 */
-export function TurnRail({ revision }: { revision: string }) {
+export function TurnRail({ revision, turns, virtualRef }: { revision: string; turns?: readonly TurnRailItem[]; virtualRef?: React.RefObject<TimelineVirtualHandle | null> }) {
   const { scrollRef, stopScroll } = useStickToBottomContext();
-  const [segments, setSegments] = useState<TurnSegment[]>([]);
+  const [domSegments, setDomSegments] = useState<TurnSegment[]>([]);
   const [active, setActive] = useState("");
   const [open, setOpen] = useState(false);
   const closeTimer = useRef(0);
   const wide = useSyncExternalStore(subscribeTurnRailMedia, () => media(TURN_RAIL_POINTER).matches && chatLayout().wide);
+  const segments: readonly TurnSegment[] = turns ?? domSegments;
 
   // 必要 effect：消息变化后从 DOM 取提问列表，并随滚动同步当前所在的一轮；窄屏与触屏不挂监听
   useEffect(() => {
     const scroller = scrollRef.current;
     if (!scroller || !wide) return;
     let frame = 0;
-    let current: TurnSegment[] = [];
+    let current: readonly TurnSegment[] = turns ?? [];
     const sync = () => {
       frame = 0;
-      setActive(activeTurn(scroller, current));
+      setActive(activeTurn(scroller, current, virtualRef?.current ?? null));
     };
     const collect = window.requestAnimationFrame(() => {
-      current = turnSegments(scroller);
-      setSegments(current);
+      if (!turns) { current = turnSegments(scroller); setDomSegments([...current]); }
       sync();
     });
     const onScroll = () => { if (!frame) frame = window.requestAnimationFrame(sync); };
@@ -573,7 +585,7 @@ export function TurnRail({ revision }: { revision: string }) {
       window.cancelAnimationFrame(frame);
       scroller.removeEventListener("scroll", onScroll);
     };
-  }, [revision, scrollRef, wide]);
+  }, [revision, scrollRef, turns, virtualRef, wide]);
   useEffect(() => () => window.clearTimeout(closeTimer.current), []);
   const listRef = useRef<HTMLOListElement>(null);
   // 必要 effect：展开时把当前一轮滚进列表视野（长会话的列表超过 60vh）
@@ -586,12 +598,13 @@ export function TurnRail({ revision }: { revision: string }) {
   const hide = () => { window.clearTimeout(closeTimer.current); closeTimer.current = window.setTimeout(() => setOpen(false), 150); };
   const jump = (segment: TurnSegment) => {
     const scroller = scrollRef.current;
-    const anchor = segment.anchor.isConnected ? segment.anchor
-      : scroller?.querySelector<HTMLElement>(`.web-message-anchor[data-message-id="${CSS.escape(segment.id)}"]`);
-    if (!scroller || !anchor) return;
+    if (!scroller) return;
+    const anchor = segment.anchor?.isConnected ? segment.anchor
+      : scroller.querySelector<HTMLElement>(`.web-message-anchor[data-message-id="${CSS.escape(segment.id)}"]`);
     // 离开贴底跟随，否则生成中的回答会把视图拉回底部。
     stopScroll();
-    settleAtReadingTop(scroller, anchor);
+    if (!anchor) virtualRef?.current?.scrollToMessageId(segment.id, "start");
+    settleAtReadingTop(scroller, anchor ?? segment.id);
     setActive(segment.id);
     setOpen(false);
   };
@@ -787,11 +800,13 @@ export function SessionReadingMemory({
   ready,
   hasMore = false,
   onRevealMissing,
+  virtualRef,
 }: {
   sessionId: string;
   ready: string;
   hasMore?: boolean;
   onRevealMissing?: (seq: number) => Promise<void>;
+  virtualRef?: React.RefObject<TimelineVirtualHandle | null>;
 }) {
   const { contentRef, escapedFromLock, scrollRef, scrollToBottom, stopScroll } = useStickToBottomContext();
   const previousSessionRef = useRef(sessionId);
@@ -939,9 +954,10 @@ export function SessionReadingMemory({
       return scroller && anchor ? { scroller, anchor } : null;
     };
 
-    // 目标消息不在当前已载入范围内：若带 seq 且还有更早历史，先按 seq 拉回那段历史再定位。
+    // 目标消息已在可见列表但尚未挂载（虚拟窗口外）时先挂载对齐；不在已载入范围内再按 seq 拉取。
     const immediate = findAnchor();
-    if (!immediate && target.seq !== undefined && latestRef.current.hasMore && !task.revealed && latestRef.current.onRevealMissing) {
+    const virtualMounted = !immediate && Boolean(virtualRef?.current?.ensureMounted(target.id, target.offset));
+    if (!immediate && !virtualMounted && target.seq !== undefined && latestRef.current.hasMore && !task.revealed && latestRef.current.onRevealMissing) {
       task.revealed = true;
       let cancelled = false;
       const cancelReveal = () => {
@@ -953,6 +969,7 @@ export function SessionReadingMemory({
         () => {
           if (cancelled || pendingTaskRef.current !== task) return;
           cancelReveal();
+          virtualRef?.current?.ensureMounted(target.id, target.offset);
           window.requestAnimationFrame(() => {
             if (cancelled || pendingTaskRef.current !== task || activeCancelRef.current) return;
             if (!findAnchor()) {
@@ -1066,7 +1083,7 @@ export function SessionReadingMemory({
       frame = window.requestAnimationFrame(step);
     };
     frame = window.requestAnimationFrame(step);
-  }, [contentRef, ready, scrollRef, scrollToBottom, sessionId, stopScroll]);
+  }, [contentRef, ready, scrollRef, scrollToBottom, sessionId, stopScroll, virtualRef]);
 
   // 必要 effect：随滚动与页面离开记录阅读位置（合并到每帧一次）；等待定位与恢复期间绝不覆盖。
   useEffect(() => {

@@ -16,6 +16,7 @@ import { StreamProjectionStore } from "./stream-projection";
 import type { ChatStatus } from "./web-chat-status";
 import { chatLayout } from "./chat-layout";
 import { webTurnTrace } from "./web-turn-trace";
+import { useTimelineVirtualWindow, type TimelineVirtualHandle } from "./use-timeline-virtual-window";
 
 const LIVE_TAIL_MESSAGES = 120;
 
@@ -345,7 +346,7 @@ function RecallSlot({ origin }: { origin: TimelineMessage }) {
 }
 
 /** 展示完整日志，引用只定位原消息，不给工具结果补造助手身份。 */
-export const DesktopTimelineMessages = React.memo(function DesktopTimelineMessages({ messages, activities, replySynced, refresh = 0, idleRef, messageElementsRef, copiedMessageId, onReply, onEditInput, onRetry, onAbandon, onCopied, onError }: {
+export const DesktopTimelineMessages = React.memo(function DesktopTimelineMessages({ messages, activities, replySynced, refresh = 0, idleRef, messageElementsRef, virtualRef, copiedMessageId, onReply, onEditInput, onRetry, onAbandon, onCopied, onError }: {
   messages: TimelineMessage[];
   activities: ReplyActivity[];
   /** 本会话的回复状态已同步（收到 reply.status）：之后没有实时活动的未收尾轮次按已结束显示。 */
@@ -353,6 +354,7 @@ export const DesktopTimelineMessages = React.memo(function DesktopTimelineMessag
   refresh?: number;
   idleRef: React.RefObject<boolean>;
   messageElementsRef: React.RefObject<Map<string, HTMLDivElement>>;
+  virtualRef?: React.RefObject<TimelineVirtualHandle | null>;
   copiedMessageId: string;
   onReply: (reply: TimelineReply) => void;
   onEditInput: (text: string) => void;
@@ -362,7 +364,8 @@ export const DesktopTimelineMessages = React.memo(function DesktopTimelineMessag
   onCopied: (id: string) => void;
   onError: (error: unknown) => void;
 }) {
-  const { stopScroll, scrollRef } = useStickToBottomContext();
+  const { stopScroll, scrollRef, contentRef } = useStickToBottomContext();
+  const selectionActive = useMessageSelectionActive();
   const byId = useMemo(() => new Map(messages.map((message) => [message.id, message])), [messages]);
   const lookupMessage = useCallback((id: string) => byId.get(id), [byId]);
   const swipeReply = useCallback((id: string) => {
@@ -440,17 +443,38 @@ export const DesktopTimelineMessages = React.memo(function DesktopTimelineMessag
     }
     return slot;
   };
+  const virtual = useTimelineVirtualWindow({
+    messages: visibleMessages, dayBreaks, disabled: selectionActive, scrollRef, contentRef, messageElementsRef, virtualRef,
+  });
+  const navigateRafRef = useRef(0);
+  useEffect(() => () => window.cancelAnimationFrame(navigateRafRef.current), []);
   const navigateImplRef = useRef<(id: string, partIndex?: number) => void>(() => {});
   navigateImplRef.current = (id: string, partIndex?: number) => {
     stopScroll();
+    window.cancelAnimationFrame(navigateRafRef.current);
     // 指向某一段或已并进别的轮次（没有自己的行）时，交给持有它的那一轮去定位并展开。
     const processOwner = partIndex === undefined && anchorIndexes.has(id) ? undefined
       : [...groups.inline.leading, ...groups.completed].find(([, members]) => members.some(message => message.id === id))?.[0];
     const index = anchorIndexes.get(processOwner ?? id);
     const activity = index === undefined ? undefined : activities[index - visibleMessages.length];
-    const row = messageElementsRef.current.get(visibleMessages[index ?? -1]?.id)
+    const targetId = index === undefined ? undefined : visibleMessages[index]?.id;
+    const row = (targetId ? messageElementsRef.current.get(targetId) : undefined)
       ?? (activity ? document.querySelector<HTMLElement>(`[data-reply-handle="${CSS.escape(activity.handle)}"]`) : null);
-    if (row) focusMessagePart(row, id, partIndex);
+    if (row) { focusMessagePart(row, id, partIndex); return; }
+    if (!targetId || !virtual.handle.scrollToMessageId(targetId, "center")) return;
+    let frames = 0;
+    const settle = () => {
+      const mounted = messageElementsRef.current.get(targetId);
+      if (mounted) {
+        focusMessagePart(mounted, id, partIndex);
+        navigateRafRef.current = window.requestAnimationFrame(() => {
+          if (mounted.isConnected) focusMessagePart(mounted, id, partIndex);
+        });
+        return;
+      }
+      if (++frames < 12) navigateRafRef.current = window.requestAnimationFrame(settle);
+    };
+    navigateRafRef.current = window.requestAnimationFrame(settle);
   };
   const onNavigate = useCallback((id: string, partIndex?: number) => navigateImplRef.current(id, partIndex), []);
   // 查找跳到收在别的轮次过程里的消息时，借这里的定位展开持有它的那一轮。
@@ -464,18 +488,19 @@ export const DesktopTimelineMessages = React.memo(function DesktopTimelineMessag
   // 宽度约两页历史：content-visibility 每次解锁都要一帧布局，用户最常滚动的近段不锁更省；
   // 更早的历史仍然锁住，改窗口宽度、开合侧栏时重排的范围有上限。
   const settledFrom = visibleMessages.length - LIVE_TAIL_MESSAGES;
-  return <RefreshTokensContext.Provider value={refreshTokens}>{visibleMessages.map((message, index) => {
+  const mountedMessages = virtual.virtualized ? visibleMessages.slice(virtual.start, virtual.end) : visibleMessages;
+  return <RefreshTokensContext.Provider value={refreshTokens}>
+    {virtual.topSpacer > 0 ? <div ref={virtual.topSpacerRef} className="virtual-spacer" data-edge="top" aria-hidden="true" style={{ height: virtual.topSpacer }} /> : null}
+    {mountedMessages.map((message, offset) => {
+    const index = virtual.start + offset;
     const compactionBoundary = isCompactionBoundaryMessage(message);
     return <React.Fragment key={message.id}>
     {dayBreaks.has(message.id) ? <DaySeparator label={dayBreaks.get(message.id)!} /> : null}
     <div
-    className={`web-message-anchor${index < settledFrom ? " history-isolated" : ""} timeline-${message.body.kind}${compactionBoundary ? " is-compaction-boundary" : ""}`}
+    className={`web-message-anchor${!virtual.virtualized && index < settledFrom ? " history-isolated" : ""} timeline-${message.body.kind}${compactionBoundary ? " is-compaction-boundary" : ""}`}
     tabIndex={-1} data-message-id={message.id} data-message-kind={message.body.kind} data-message-seq={message.seq}
     data-copied={copiedMessageId === message.id || undefined}
-    ref={(element) => {
-      if (element) messageElementsRef.current.set(message.id, element);
-      else messageElementsRef.current.delete(message.id);
-    }}>
+    ref={(element) => virtual.bindRow(message.id, element)}>
     <TimelineMessageView message={message} turnStartedAt={turnStarts.get(message.id)} hideBody={groups.hiddenBodies.has(message.id) || groups.moved.has(message.id)} processMessages={groups.completed.get(message.id)} turnOpen={groups.unsettled.has(message.id)}
       inlineReply={groups.inline.outputs.has(message.id)} leadingProcess={groups.inline.leading.get(message.id)}
       hideProcess={groups.moved.has(message.id)} lookupMessage={lookupMessage} toolResults={toolResults} onNavigate={onNavigate} onError={onError}
@@ -506,7 +531,10 @@ export const DesktopTimelineMessages = React.memo(function DesktopTimelineMessag
     </div> : null}
   </div>
   </React.Fragment>;
-  })}</RefreshTokensContext.Provider>;
+  })}
+    {virtual.bottomSpacer > 0 && virtual.end < visibleMessages.length
+      ? <div className="virtual-spacer" data-edge="bottom" aria-hidden="true" style={{ height: virtual.bottomSpacer }} /> : null}
+  </RefreshTokensContext.Provider>;
 }, (previous, next) => {
   // 草稿正文只更新活动行；身份/活动阶段变化才让稳定输入槽位重新读取事实。
   return previous.messages === next.messages
@@ -514,6 +542,7 @@ export const DesktopTimelineMessages = React.memo(function DesktopTimelineMessag
     && previous.replySynced === next.replySynced
     && previous.refresh === next.refresh
     && previous.messageElementsRef === next.messageElementsRef
+    && previous.virtualRef === next.virtualRef
     && previous.copiedMessageId === next.copiedMessageId
     && previous.onReply === next.onReply
     && previous.onEditInput === next.onEditInput
