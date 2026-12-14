@@ -1,6 +1,7 @@
-import { useEffect, useState } from "react";
+import { useCallback, useContext, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { ReplyActivity, TimelineMessage } from "./message-timeline";
 import { PluginUiSlot } from "./plugin-ui-runtime";
+import { ReplyActivityStoreContext } from "./reply-activity-store";
 import { SwapText } from "./swap-text";
 import type { ChatStatus } from "./web-chat-status";
 
@@ -10,6 +11,8 @@ const STATS_SETTLED_MS = 3000;
 const STATS_FADE_MS = 150;
 /** 等待类阶段持续这么久才换上它的文案：短于约 1 秒的切换不闪。 */
 const PHASE_SETTLE_MS = 1000;
+/** 解码速率读数节流间隔：阶段切换立即响应，纯 tok/s 波动最多每 350ms 刷新一次 DOM。 */
+const RATE_THROTTLE_MS = 350;
 
 type StatsPhase = "active" | "settled" | "fading" | "gone";
 
@@ -37,7 +40,8 @@ export function ComposerStatsLine({ sessionId, messages, activities, connected, 
   /** 已请求停止、本轮还没停下（当前工具跑完才停）：与停止钮的"正在停止"同一说法。 */
   stopping?: boolean;
 }) {
-  const live = replyPhase(activities, messages, status);
+  const liveActivities = useThrottledReplyActivities(activities);
+  const live = replyPhase(liveActivities, messages, status);
   const active = live !== null;
   const shown = useSteadyPhase(live);
   const liveRate = liveRateOf(live);
@@ -147,6 +151,57 @@ function liveRateOf(phase: ReplyPhase | null): number | null {
 /** 生成中的速度读数：与结算摘要同一口径，十以上取整，十以下保留一位小数。 */
 function formatRate(rate: number): string {
   return rate >= 10 ? String(Math.round(rate)) : (Math.round(rate * 10) / 10).toFixed(1);
+}
+
+function telemetrySignature(activities: readonly ReplyActivity[]): { phase: string; rate: string } {
+  for (let index = activities.length - 1; index >= 0; index -= 1) {
+    const activity = activities[index];
+    if (!activity.active) continue;
+    const preview = activity.preview;
+    if (!preview) return { phase: `a:${activity.handle}:${activity.source}:none`, rate: "" };
+    const stage = preview.retry_status ? "r" : preview.text ? "o" : preview.thinking ? "t" : "w";
+    const rateValue = (preview.output_deltas ?? 0) >= 2 && preview.decode_ms != null && preview.decode_ms >= 500
+      ? (preview.output_deltas ?? 0) / (preview.decode_ms / 1000) : null;
+    const rate = rateValue === null ? "" : formatRate(rateValue);
+    return {
+      phase: `a:${activity.handle}:${activity.source}:${preview.message_id}:${stage}:${preview.first_token_ms ?? ""}:${rate ? "1" : "0"}`,
+      rate,
+    };
+  }
+  return { phase: "idle", rate: "" };
+}
+
+/** 订阅实时活动遥测：阶段与首字变化立即通知，速率数字变化按 ~350ms 节流。 */
+function useThrottledReplyActivities(fallback: readonly ReplyActivity[]): readonly ReplyActivity[] {
+  const store = useContext(ReplyActivityStoreContext);
+  const snapshotRef = useRef<readonly ReplyActivity[]>(store ? store.readAll() : fallback);
+  const subscribe = useCallback((onStoreChange: () => void) => {
+    if (!store) return () => {};
+    let lastSig = telemetrySignature(snapshotRef.current);
+    let lastRateAt = 0;
+    let timer = 0;
+    const commit = () => {
+      timer = 0;
+      const current = store.readAll();
+      snapshotRef.current = current;
+      lastSig = telemetrySignature(current);
+      lastRateAt = performance.now();
+      onStoreChange();
+    };
+    const onUpdate = () => {
+      const nextSig = telemetrySignature(store.readAll());
+      if (nextSig.phase !== lastSig.phase) { window.clearTimeout(timer); commit(); return; }
+      if (nextSig.rate === lastSig.rate) return;
+      const elapsed = performance.now() - lastRateAt;
+      if (elapsed >= RATE_THROTTLE_MS) { window.clearTimeout(timer); commit(); }
+      else if (!timer) timer = window.setTimeout(commit, RATE_THROTTLE_MS - elapsed);
+    };
+    const unsubscribe = store.subscribeAll(onUpdate);
+    if (store.readAll() !== snapshotRef.current) onUpdate();
+    return () => { unsubscribe(); window.clearTimeout(timer); };
+  }, [store]);
+  const getSnapshot = useCallback(() => (store ? snapshotRef.current : fallback), [fallback, store]);
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }
 
 /** 已持续秒数；每秒只重渲染这一小段文字。 */

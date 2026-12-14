@@ -8,6 +8,7 @@ import type { StreamProjectionStore } from "./stream-projection";
 import { isGeneratingChatStatus, type ChatStatus } from "./web-chat-status";
 import { chatLayout, subscribeChatLayout } from "./chat-layout";
 import type { ReplyActivity, TimelineMessage } from "./message-timeline";
+import { useLiveReplyActivities } from "./reply-activity-store";
 import { useExitPresence } from "./presence";
 
 // 每个滚动容器对应当前锚定回合的释放函数；点击「回到底部 / 还在生成」时解除锁定。
@@ -47,6 +48,7 @@ export function DesktopAutoScroll({
     [baselineLastMessage, streamStore],
   );
   const lastMessage = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+  const liveReplyActivities = useLiveReplyActivities(replyActivities);
   const lastBlock = lastMessage?.blocks.at(-1);
   const scrollKey = [
     messages.length,
@@ -55,7 +57,7 @@ export function DesktopAutoScroll({
     lastMessage?.blocks.length ?? 0,
     lastBlock && lastBlock.kind !== "tool" ? lastBlock.content.length : "",
     timelineMessages.at(-1)?.id ?? "",
-    ...replyActivities.map((item) => `${item.handle}:${item.preview?.message_id}:${item.preview?.text.length}:${item.preview?.thinking.length}`),
+    ...liveReplyActivities.map((item) => `${item.handle}:${item.preview?.message_id}:${item.preview?.text.length}:${item.preview?.thinking.length}`),
   ].join(":");
   const lastMessageRole = lastMessage?.role;
 
@@ -346,7 +348,8 @@ export function ReadingReturnButton({ generating }: { generating: boolean }) {
     resizeObserver.observe(scroller);
     if (content) resizeObserver.observe(content);
     const mutationObserver = content ? new MutationObserver(schedule) : null;
-    mutationObserver?.observe(content!, { childList: true, subtree: true, characterData: true });
+    // 流式逐字追加由 ResizeObserver(content) 在换行增高时跟进，不订阅 characterData 避免每字触发几何测量。
+    mutationObserver?.observe(content!, { childList: true, subtree: true });
     return () => {
       scroller.removeEventListener("scroll", schedule);
       resizeObserver.disconnect();

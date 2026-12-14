@@ -274,11 +274,15 @@ export function ToolDataValue({ value }: { value: unknown }) {
 
 function NestedDataDisclosure({ value }: { value: unknown }) {
   const [open, setOpen] = useState(false);
+  const [mounted, setMounted] = useState(false);
+  const prefetch = () => setMounted(true);
   return <div className="tool-result-nested" data-disclosure-root="">
-    <button type="button" className="tool-result-nested__trigger" data-disclosure-trigger="" aria-expanded={open} onClick={() => setOpen((current) => !current)}>
+    <button type="button" className="tool-result-nested__trigger" data-disclosure-trigger="" aria-expanded={open}
+      onPointerEnter={prefetch} onFocus={prefetch}
+      onClick={() => { setMounted(true); setOpen((current) => !current); }}>
       <ChevronDown className={`tool-result-nested__chevron${open ? " open" : ""}`} size={12} aria-hidden="true" />
       <span>展开数据</span>
     </button>
-    <Disclosure open={open}><ToolDataValue value={value} /></Disclosure>
+    <Disclosure open={open}>{mounted || open ? <ToolDataValue value={value} /> : null}</Disclosure>
   </div>;
 }

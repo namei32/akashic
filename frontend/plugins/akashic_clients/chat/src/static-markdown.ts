@@ -54,8 +54,21 @@ export function markdownPlainText(markdown: string): string {
   return (root.textContent ?? "").replace(/\s+/gu, " ").trim();
 }
 
+const STATIC_MARKDOWN_CACHE_LIMIT = 256;
+const STATIC_MARKDOWN_CACHE_MAX_CHARS = 65_536;
+const staticMarkdownCache = new Map<string, string>();
+
 /** Render settled GFM while keeping raw HTML and unsafe protocols inert. */
 export function renderStaticMarkdown(markdown: string) {
+  const cacheable = markdown.length <= STATIC_MARKDOWN_CACHE_MAX_CHARS;
+  if (cacheable) {
+    const cached = staticMarkdownCache.get(markdown);
+    if (cached !== undefined) {
+      staticMarkdownCache.delete(markdown);
+      staticMarkdownCache.set(markdown, cached);
+      return cached;
+    }
+  }
   const html = micromark(markdown, {
     extensions: [gfm(), cjkFriendly(), kaomojiLiteralExtension(markdown)],
     // 脚注区的隐藏标题与返回链接读屏名默认是英文（Footnotes / Back to reference 1）：与富渲染路径同说"返回引用 1"。
@@ -153,5 +166,13 @@ export function renderStaticMarkdown(markdown: string) {
     pre.replaceWith(frame);
     frame.append(pre, button);
   }
-  return template.innerHTML;
+  const rendered = template.innerHTML;
+  if (cacheable) {
+    staticMarkdownCache.set(markdown, rendered);
+    if (staticMarkdownCache.size > STATIC_MARKDOWN_CACHE_LIMIT) {
+      const oldest = staticMarkdownCache.keys().next().value;
+      if (oldest !== undefined) staticMarkdownCache.delete(oldest);
+    }
+  }
+  return rendered;
 }
