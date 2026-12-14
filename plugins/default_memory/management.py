@@ -32,7 +32,8 @@ def browse(store: Store, graph: str, request: Browse) -> dict[str, object]:
         clauses.append(source_match)
         values.extend([request.source_ref] * 2)
     if request.has_embedding is not None:
-        clauses.append("json_array_length(embedding)" + (">0" if request.has_embedding else "=0"))
+        has_vec = "CASE WHEN typeof(embedding)='blob' THEN length(embedding)>0 ELSE json_array_length(embedding)>0 END"
+        clauses.append(f"({has_vec})" if request.has_embedding else f"NOT ({has_vec})")
     where = " AND ".join(clauses)
     order = {
         "updated_at": "updated_at",

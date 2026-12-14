@@ -4,15 +4,18 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+import struct
 import re
+import threading
+import weakref
 from contextlib import contextmanager
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
 from collections.abc import Iterator, Mapping, Sequence
 from .schema import Draft, Fact, Memory, Source
-from .retrieval import normalized
+from .retrieval import normalized, validate_vector
 
 _SCHEMA = """
 CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -49,11 +52,155 @@ def digest(value: object) -> str:
     return hashlib.sha256(encode(value).encode()).hexdigest()
 
 
+def _encode_vector(vector: Sequence[float]) -> bytes:
+    return struct.pack(f"<{len(vector)}f", *vector)
+
+
+def _decode_vector(raw: object) -> tuple[float, ...]:
+    if isinstance(raw, (bytes, bytearray, memoryview)):
+        data = raw if isinstance(raw, bytes) else bytes(raw)
+        if len(data) % 4 != 0:
+            raise ValueError("Invalid stored binary memory embedding")
+        return struct.unpack(f"<{len(data) // 4}f", data)
+    if isinstance(raw, str):
+        return tuple(json.loads(raw))
+    raise ValueError("Invalid stored memory embedding")
+
+
+def _data_version(db: sqlite3.Connection) -> int:
+    return int(db.execute("PRAGMA data_version").fetchone()[0])
+
+
+@dataclass
+class _PoolState:
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    writer_lock: threading.Lock = field(default_factory=threading.Lock)
+    ro_pool: list[sqlite3.Connection] = field(default_factory=list)
+    ro_versions: dict[int, tuple[int, int | None]] = field(default_factory=dict)
+    writer_conn: sqlite3.Connection | None = None
+
+
+def _close_quietly(conn: sqlite3.Connection | None) -> None:
+    if conn is not None:
+        try:
+            conn.close()
+        except sqlite3.Error:
+            pass
+
+
+def _rollback_ok(conn: sqlite3.Connection, healthy: bool) -> bool:
+    if not healthy or not conn.in_transaction:
+        return healthy
+    try:
+        conn.rollback()
+        return True
+    except BaseException:
+        return False
+
+
+def _close_pool_state(pool: _PoolState) -> None:
+    with pool.writer_lock, pool.lock:
+        writer, pool.writer_conn = pool.writer_conn, None
+        conns = list(pool.ro_pool)
+        pool.ro_pool.clear()
+        pool.ro_versions.clear()
+    _close_quietly(writer)
+    for conn in conns:
+        _close_quietly(conn)
+
+
 class Store:
     """No handle to sessions.db, attachments, Markdown or Akasha graphs."""
 
     def __init__(self, path: Path):
         self.path = path
+        self._pool = _PoolState()
+        self._write_epoch = 0
+        self._writer_dv: int | None = None
+        self._cache_uses_writer = False
+        self._items_cache: dict[str, tuple[int, tuple[Memory, ...]]] = {}
+        self._finalizer = weakref.finalize(self, _close_pool_state, self._pool)
+
+    @staticmethod
+    def configure_connection(db: sqlite3.Connection, *, create: bool = False, write: bool = False) -> None:
+        db.row_factory = sqlite3.Row
+        for pragma in ("busy_timeout=30000", "cache_size=-16384", "mmap_size=134217728", "temp_store=MEMORY"):
+            db.execute("PRAGMA " + pragma)
+        if create:
+            db.execute("PRAGMA journal_mode=WAL")
+        db.execute("PRAGMA synchronous=NORMAL" if (create or write) else "PRAGMA query_only=ON")
+
+    def close(self) -> None:
+        _close_pool_state(self._pool)
+        with self._pool.writer_lock, self._pool.lock:
+            self._writer_dv = None
+            self._cache_uses_writer = False
+            self._write_epoch += 1
+            self._items_cache.clear()
+
+    def _invalidate_cache(self) -> None:
+        with self._pool.lock:
+            self._write_epoch += 1
+            self._items_cache.clear()
+
+    def _open_conn(self, mode: str, *, create: bool = False, write: bool = False) -> sqlite3.Connection:
+        db = sqlite3.connect(f"{self.path.resolve().as_uri()}?mode={mode}", uri=True, timeout=30, check_same_thread=False)
+        try:
+            self.configure_connection(db, create=create, write=write)
+            return db
+        except BaseException:
+            db.close()
+            raise
+
+    @contextmanager
+    def _borrow_ro(self) -> Iterator[sqlite3.Connection]:
+        with self._pool.lock:
+            conn = self._pool.ro_pool.pop() if self._pool.ro_pool else None
+        if conn is None:
+            conn = self._open_conn("ro")
+            dv = _data_version(conn)
+            with self._pool.lock:
+                self._pool.ro_versions[id(conn)] = (dv, None)
+        healthy = True
+        try:
+            yield conn
+        except sqlite3.DatabaseError:
+            healthy = False
+            raise
+        finally:
+            healthy = _rollback_ok(conn, healthy)
+            with self._pool.lock:
+                returned = healthy and len(self._pool.ro_pool) < 4
+                if returned:
+                    self._pool.ro_pool.append(conn)
+                else:
+                    self._pool.ro_versions.pop(id(conn), None)
+            if not returned:
+                _close_quietly(conn)
+
+    @contextmanager
+    def _write_connection(self, *, invalidate_items: bool = True) -> Iterator[sqlite3.Connection]:
+        with self._pool.writer_lock:
+            db = self._pool.writer_conn
+            if db is None:
+                db = self._open_conn("rw", write=True)
+                self._writer_dv = _data_version(db)
+                self._pool.writer_conn = db
+                self._invalidate_cache()
+            healthy = True
+            try:
+                yield db
+            except sqlite3.DatabaseError:
+                healthy = False
+                raise
+            finally:
+                if not _rollback_ok(db, healthy):
+                    self._pool.writer_conn = None
+                    self._writer_dv = None
+                    _close_quietly(db)
+                    self._invalidate_cache()
+                elif invalidate_items:
+                    self._invalidate_cache()
 
     def initialize(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -94,29 +241,38 @@ class Store:
 
     @contextmanager
     def connection(self, *, create: bool = False, write: bool = False) -> Iterator[sqlite3.Connection]:
-        mode = "rwc" if create else "rw" if write else "ro"
-        db = sqlite3.connect(f"{self.path.as_uri()}?mode={mode}", uri=True, timeout=30)
-        db.row_factory = sqlite3.Row
+        if not create and not write:
+            with self._borrow_ro() as db:
+                yield db
+            return
+        if not create:
+            with self._write_connection(invalidate_items=True) as db:
+                yield db
+            return
+        db = self._open_conn("rwc", create=True, write=True)
         try:
-            if create:
-                db.execute("PRAGMA journal_mode=WAL")
-            if create or write:
-                db.execute("PRAGMA synchronous=FULL")
             yield db
         finally:
-            db.close()
+            _close_quietly(db)
+            self._invalidate_cache()
 
     def space(self, identity: str, dimension: int, *, initialize: bool = False) -> None:
         encoded = encode([identity, dimension])
-        with self.connection(write=initialize) as db:
-            if initialize:
-                db.execute("BEGIN IMMEDIATE")
-                db.execute("INSERT OR IGNORE INTO metadata VALUES ('embedding_space',?)", (encoded,))
+        with self.connection() as db:
+            row = db.execute("SELECT value FROM metadata WHERE key='embedding_space'").fetchone()
+        if row is not None:
+            if row[0] != encoded:
+                raise ValueError("Default Memory embedding space changed; explicit migration required")
+            return
+        if not initialize:
+            return
+        with self._write_connection(invalidate_items=True) as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("INSERT OR IGNORE INTO metadata VALUES ('embedding_space',?)", (encoded,))
             row = db.execute("SELECT value FROM metadata WHERE key='embedding_space'").fetchone()
             if row is not None and row[0] != encoded:
                 raise ValueError("Default Memory embedding space changed; explicit migration required")
-            if initialize:
-                db.commit()
+            db.commit()
 
     def dimension(self) -> int | None:
         with self.connection() as db:
@@ -126,7 +282,7 @@ class Store:
     @staticmethod
     def decode(row: sqlite3.Row) -> Memory:
         return Memory(row["id"], row["graph"], Fact.model_validate_json(row["fact"]),
-                      tuple(json.loads(row["embedding"])), row["reinforcement"],
+                      _decode_vector(row["embedding"]), row["reinforcement"],
                       row["created_at"], row["updated_at"], row["status"], row["source_key"])
 
     @staticmethod
@@ -179,18 +335,78 @@ class Store:
                 return replace(item, fact=item.fact.model_copy(update={"evidence_ids": refs}))
         raise ValueError("Active memory has no surviving source evidence")
 
-    def items(self, graph: str) -> tuple[Memory, ...]:
-        with self.connection() as db:
-            db.execute("BEGIN")
-            rows = db.execute("SELECT * FROM memory_items WHERE graph=? AND status='active' ORDER BY id", (graph,)).fetchall()
-            removed = self._retracted(db, graph)
-            found = tuple(self.project(db, row, removed) for row in rows)
-        dimension = self.dimension()
-        if found and dimension is None:
+    def _check_writer_dv(self) -> tuple[bool, int | None]:
+        if not self._pool.writer_lock.acquire(blocking=False):
+            return False, None
+        try:
+            db = self._pool.writer_conn
+            if db is None or db.in_transaction:
+                return False, None
+            dv = _data_version(db)
+            if dv != self._writer_dv:
+                self._writer_dv = dv
+                self._invalidate_cache()
+            return True, dv
+        finally:
+            self._pool.writer_lock.release()
+
+    def _read_items_on(self, db: sqlite3.Connection, graph: str) -> tuple[Memory, ...]:
+        db.execute("BEGIN")
+        rows = db.execute("SELECT * FROM memory_items WHERE graph=? AND status='active' ORDER BY id", (graph,)).fetchall()
+        removed = self._retracted(db, graph)
+        dim_row = db.execute("SELECT value FROM metadata WHERE key='embedding_space'").fetchone()
+        dimension = None if dim_row is None else int(json.loads(dim_row[0])[1])
+        pairs = [(self.project(db, row, removed), isinstance(row["embedding"], (bytes, bytearray, memoryview))) for row in rows]
+        db.rollback()
+        if pairs and dimension is None:
             raise ValueError("Stored memories have no embedding space")
-        for item in found:
-            normalized(item.vector, dimension or 0)
-        return found
+        for item, is_blob in pairs:
+            validate_vector(item.vector, dimension or 0, trusted_floats=is_blob)
+        return tuple(item for item, _ in pairs)
+
+    def items(self, graph: str) -> tuple[Memory, ...]:
+        has_writer, writer_dv = self._check_writer_dv()
+        if has_writer:
+            with self._pool.lock:
+                epoch = self._write_epoch
+                cached = self._items_cache.get(graph) if self._cache_uses_writer else None
+                if cached is not None and cached[0] == epoch:
+                    return cached[1]
+            with self._borrow_ro() as db:
+                found = self._read_items_on(db, graph)
+            ok_after, dv_after = self._check_writer_dv()
+            if ok_after and dv_after == writer_dv:
+                with self._pool.lock:
+                    if self._write_epoch == epoch:
+                        if not self._cache_uses_writer:
+                            self._items_cache.clear()
+                            self._cache_uses_writer = True
+                        self._items_cache[graph] = (epoch, found)
+            return found
+        with self._borrow_ro() as db:
+            dv, cid, writer_busy = _data_version(db), id(db), self._pool.writer_conn is not None
+            with self._pool.lock:
+                prev_dv, verified = self._pool.ro_versions.get(cid, (dv, None))
+                if dv != prev_dv:
+                    self._write_epoch += 1
+                    self._items_cache.clear()
+                    verified = self._write_epoch
+                    self._pool.ro_versions[cid] = (dv, verified)
+                cached = (self._items_cache.get(graph)
+                          if not writer_busy and not self._cache_uses_writer and verified == self._write_epoch else None)
+                if cached is not None and cached[0] == self._write_epoch:
+                    return cached[1]
+                epoch = self._write_epoch
+            found = self._read_items_on(db, graph)
+            if not writer_busy and _data_version(db) == dv:
+                with self._pool.lock:
+                    if not self._cache_uses_writer and self._write_epoch == epoch:
+                        if verified is None:
+                            self._write_epoch += 1
+                            self._items_cache.clear()
+                        self._pool.ro_versions[cid] = (dv, self._write_epoch)
+                        self._items_cache[graph] = (self._write_epoch, found)
+            return found
 
     def learned(self) -> dict[str, tuple[str, str]]:
         if not self.path.exists():
@@ -343,7 +559,7 @@ class Store:
                     identity = "dm_" + digest([source.key, index])[:24]
                     db.execute("INSERT INTO memory_items VALUES (?,?,?,?,?,?,1,?,?,'active',?)",
                                (identity, source.graph, fact.kind, content_hash, fact.model_dump_json(),
-                                encode(vector), source.timestamp, source.timestamp, source.key))
+                                _encode_vector(vector), source.timestamp, source.timestamp, source.key))
                 db.execute("INSERT INTO origins VALUES (?,?,?,?)",
                            (source.key, index, identity, encode(fact.evidence_ids)))
                 db.executemany("INSERT OR IGNORE INTO evidence_links VALUES (?,?)",
@@ -377,7 +593,7 @@ class Store:
         return value
 
     def save_receipt(self, key: str, fingerprint: str, value: Mapping[str, object]) -> dict[str, object]:
-        with self.connection(write=True) as db:
+        with self._write_connection(invalidate_items=False) as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT fingerprint,value FROM receipts WHERE key=?", (key,)).fetchone()
             if row is not None:
@@ -434,7 +650,7 @@ class Store:
             raise ValueError("Invalid learning control version")
         key = "control:" + request_id
         fingerprint = digest([paused, expected_version])
-        with self.connection(write=True) as db:
+        with self._write_connection(invalidate_items=False) as db:
             db.execute("BEGIN IMMEDIATE")
             saved = db.execute("SELECT fingerprint,value FROM receipts WHERE key=?", (key,)).fetchone()
             if saved is not None:
@@ -475,7 +691,7 @@ class Store:
         if not request_id or len(request_id) > 128 or type(expected_version) is not int or expected_version < 0:
             raise ValueError("Invalid retry request")
         key, fingerprint = "control:" + request_id, digest(["retry", expected_version])
-        with self.connection(write=True) as db:
+        with self._write_connection(invalidate_items=False) as db:
             db.execute("BEGIN IMMEDIATE")
             saved = db.execute("SELECT fingerprint,value FROM receipts WHERE key=?", (key,)).fetchone()
             if saved is not None:
@@ -504,7 +720,7 @@ class Store:
             return receipt
 
     def settle_retry(self, key: str) -> None:
-        with self.connection(write=True) as db:
+        with self._write_connection(invalidate_items=False) as db:
             db.execute("BEGIN IMMEDIATE")
             pending = self._retry_sources(db)
             if key in pending:
@@ -517,7 +733,7 @@ class Store:
             return {} if row is None else json.loads(row[0])
 
     def note_failure(self, key: str, reason: str) -> None:
-        with self.connection(write=True) as db:
+        with self._write_connection(invalidate_items=False) as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT value FROM metadata WHERE key='failures'").fetchone()
             failures = {} if row is None else json.loads(row[0])
@@ -526,7 +742,8 @@ class Store:
             db.commit()
 
     def retry_epoch(self, *, advance: bool = False) -> int:
-        with self.connection(write=advance) as db:
+        cm = self._write_connection(invalidate_items=False) if advance else self.connection()
+        with cm as db:
             if advance:
                 db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT value FROM metadata WHERE key='retry_epoch'").fetchone()

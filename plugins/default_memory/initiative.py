@@ -166,7 +166,7 @@ class Initiative:
             db = sqlite3.connect(self.runtime.store.path.resolve().as_uri() + "?mode=rw",
                                  uri=True, timeout=30, check_same_thread=False)
             connections.append(db)
-            db.row_factory = sqlite3.Row
+            self.runtime.store.configure_connection(db, write=True)
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT fingerprint,value FROM receipts WHERE key=?",
                              ("initiative-snapshot:" + request_id,)).fetchone()
