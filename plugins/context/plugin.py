@@ -220,7 +220,10 @@ class ContextBuilder:
                     "content": json.dumps(
                         {
                             "summary": decoded_materials.summary.content,
-                            "reference": decoded_materials.summary.reference,
+                            "reference": (
+                                decoded_materials.summary.prompt_reference
+                                or decoded_materials.summary.reference
+                            ),
                         },
                         ensure_ascii=False,
                         separators=(",", ":"),

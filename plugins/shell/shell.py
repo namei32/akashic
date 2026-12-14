@@ -418,7 +418,9 @@ async def register_shell(ctx: Context, config: Config | None = None) -> tuple[To
     async def environment(_snapshot: tuple[Message, ...], _source: str) -> Mapping[str, object]:
         """请求准备时公开实际默认 shell；安装和归档装配不探测执行环境。"""
         shell = ctx.require(PROCESSES).resolve_shell()
-        return {"reminders": ({"name": "shell-environment", "priority": 350, "replay": False,
+        # 默认 shell 随宿主静态固定；按 0096 保持用户级 reminder 权限并允许 replay，
+        # 避免每步被当作实时 current_context 阻断 continuation 并击穿跨轮前缀缓存。
+        return {"reminders": ({"name": "shell-environment", "priority": 350, "replay": True,
                                "text": f"默认命令 shell：{shell.path}（{shell.kind.value}）。"
                                "未指定 shell 参数时使用此环境，命令须遵守该 shell 的语法；"
                                "需要 Bash 或其他 shell 时显式传入 shell 参数，不要假定默认是 Bash。"},)}

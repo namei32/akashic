@@ -1,7 +1,6 @@
 """摘要与当前引用同事务发布；旧 generation 始终保留。"""
 from __future__ import annotations
 
-import json
 from collections.abc import Callable, Mapping
 from typing import Annotated, Literal, Self, cast
 
@@ -15,7 +14,6 @@ from plugins.ledger.contract import (
     OwnerTransaction,
     PreparedAppend,
 )
-from plugins.ledger.contract import json_value
 from plugins.compaction.contract import (
     COMPACTION_SUMMARIES as COMPACTION_SUMMARIES,
 )
@@ -166,6 +164,18 @@ class SummaryLookup:
         return record
 
 
+def _record_fields(value: object) -> dict[str, object]:
+    """将 OwnerStore 读出的冻结映射浅转为 Pydantic strict 可校验字段，免去整包 JSON 往返。"""
+    if not isinstance(value, Mapping):
+        raise ValueError("摘要记录必须是对象")
+    fields: dict[str, object] = {}
+    for key, item in value.items():
+        if not isinstance(key, str):
+            raise ValueError("摘要记录键必须是字符串")
+        fields[key] = tuple(item) if isinstance(item, list) else item
+    return fields
+
+
 class SummaryRecords:
     """compaction 的唯一发布入口；调用者只能创建记录或读取已有内容。"""
 
@@ -176,7 +186,7 @@ class SummaryRecords:
         row = self._state.read(SUMMARY_KEY + reference)
         if row is None:
             return None
-        record = SummaryRecord.model_validate_json(json.dumps(json_value(row.value)))
+        record = SummaryRecord.model_validate(_record_fields(row.value))
         if record.reference != reference or row.version != 0:
             raise ValueError("摘要记录的身份或不可变版本损坏")
         return record
@@ -199,7 +209,7 @@ class SummaryRecords:
         row = self._state.read(HEAD_KEY + session_id)
         if row is None:
             return None
-        head = _Head.model_validate_json(json.dumps(json_value(row.value)))
+        head = _Head.model_validate(_record_fields(row.value))
         record = self.read(head.reference, known=known)
         if record is None or record.session_id != session_id:
             raise ValueError("摘要 head 没有对应 Session 的已发布记录")
