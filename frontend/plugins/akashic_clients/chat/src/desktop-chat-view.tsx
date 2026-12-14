@@ -33,6 +33,7 @@ import { MarqueeText } from "./marquee-text";
 import { CopyNotice, useCopyLastCode } from "./copy-last-code";
 import { isGeneratingChatStatus } from "./web-chat-status";
 import { SteerCards } from "./steer-cards";
+import { ReplyActivityStoreContext } from "./reply-activity-store";
 
 interface DesktopChatViewProps {
   controller: DesktopChatController;
@@ -70,7 +71,10 @@ export function DesktopChatView({ controller }: DesktopChatViewProps) {
   const shownActivities = historyWindow ? NO_ACTIVITIES : controller.replyActivities;
   const replyGroups = useMemo(() => timelineReplyGroups(shownTimeline, shownActivities), [shownTimeline, shownActivities]);
   const inputStarts = useMemo(() => timelineInputStarts(shownTimeline), [shownTimeline]);
-  const refreshTokens = timelineSourceRefreshTokens(shownTimeline, shownActivities, controller.timelineRefresh);
+  const refreshTokens = useMemo(
+    () => timelineSourceRefreshTokens(shownTimeline, shownActivities, controller.timelineRefresh),
+    [shownTimeline, shownActivities, controller.timelineRefresh],
+  );
   const toolResults = useMemo(() => timelineToolResults(shownTimeline), [shownTimeline]);
   const liveToolToken = useLiveToolResultToken(controller.activeSessionId, toolResults, controller.historyLoading);
   const {
@@ -138,7 +142,7 @@ export function DesktopChatView({ controller }: DesktopChatViewProps) {
   const find = useThreadFind();
   const findHost = useMemo(() => ({ sessionId: activeSessionId, reveal: controller.historyWindow.reveal }),
     [activeSessionId, controller.historyWindow.reveal]);
-  const committed = new Set(timelineMessages.map((message) => message.id));
+  const committed = useMemo(() => new Set(timelineMessages.map((message) => message.id)), [timelineMessages]);
   const hasMessages = messages.length + timelineMessages.length + replyActivities.length > 0;
   // 读取已有会话期间就按会话版式摆放：输入区停在底部，消息到达时不从屏幕中央跳下来。
   // 刷新或通知入口带着会话打开时，会话要等聊天就绪才开始读取；外壳需要配置、启动中或不可用时让给引导页。
@@ -148,6 +152,7 @@ export function DesktopChatView({ controller }: DesktopChatViewProps) {
   const conversationLayout = hasMessages || sessionOpening || historyFailed;
 
   return (
+    <ReplyActivityStoreContext.Provider value={controller.replyActivityStore}>
     <main className="chat-shell">
       <div className="chat-shell-body" ref={shellRef} style={rail.style}>
         {isCompact ? <CompactSidebarShortcuts groups={navigationGroups} onNewChat={startNewChat} /> : <DesktopSidebar
@@ -311,6 +316,7 @@ export function DesktopChatView({ controller }: DesktopChatViewProps) {
       </section>
       </div>
     </main>
+    </ReplyActivityStoreContext.Provider>
   );
 }
 

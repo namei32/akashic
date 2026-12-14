@@ -31,7 +31,8 @@ export function stripConceptSeparator(text: string) {
  */
 export function configureReadingMarkdown(markdown: MarkdownIt): MarkdownIt {
   markdown.core.ruler.push("akashic_numeric_tables", (state: { tokens: MarkdownToken[] }) => {
-    state.tokens = alignNumericTableTokens(state.tokens);
+    const aligned = alignNumericTableTokens(state.tokens);
+    if (aligned !== state.tokens) state.tokens = aligned;
   });
   markdown.inline.ruler.before("math", "akashic_currency_dollar", (rawState: unknown, silent?: boolean) => {
     const state = rawState as DollarState;
@@ -63,7 +64,9 @@ function isRejectedDollar(source: string, offset: number): boolean {
 
 /** parser 会把未指定的表格对齐转成 left，因此在 token 阶段补齐数值列对齐。 */
 function alignNumericTableTokens(tokens: MarkdownToken[]) {
-  const result = [...tokens];
+  // 无表格时直接返回原引用，避免流式每帧拷贝整份 tokens 数组并保留增量解析的稳定节点身份。
+  if (!tokens.some((token) => token.type === "table_open")) return tokens;
+  let result: MarkdownToken[] | null = null;
   let columns: number[][] = [];
   let column = 0;
   let inTable = false;
@@ -82,13 +85,14 @@ function alignNumericTableTokens(tokens: MarkdownToken[]) {
         for (const cell of cells) {
           const attrs = tokens[cell].attrs ?? [];
           if (attrs.some(([name]) => name === "style" || name === "align")) continue;
+          result ??= [...tokens];
           result[cell] = { ...tokens[cell], attrs: [...attrs, ["style", "text-align:right"]] };
         }
       }
       inTable = false;
     }
   }
-  return result;
+  return result ?? tokens;
 }
 
 /** 异步边界统一报告 Clipboard API 缺失与浏览器拒绝复制。 */

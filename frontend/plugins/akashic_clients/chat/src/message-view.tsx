@@ -62,6 +62,7 @@ import type { MessageResponseProps } from "@/components/ai-elements/message-resp
 import { Disclosure, formatToolDuration, keepAt, prefersReducedMotion, ToolResultContent, useStickyDisclosure } from "./tool-result-view";
 import { FindRegionCount, useFindRegion } from "./thread-find";
 import { IconSwap } from "./icon-swap";
+import { useLiveReplyActivity } from "./reply-activity-store";
 
 const LazyMessageResponse = lazy<ComponentType<MessageResponseProps>>(() =>
   import("@/components/ai-elements/message-response").then(({ MessageResponse }) => ({ default: MessageResponse }), richRendererFallback),
@@ -120,7 +121,7 @@ const MessageBody = memo(function MessageBody({
 });
 
 /** 草稿复用聊天的等待和思考组件，提交后由相同样式的历史行接替。 */
-export function ReplyActivityView({ activity, committed, onError, onStop, processMessages = [], toolResults = new Map(), inputStarts = new Map(), refreshToken }: {
+export const ReplyActivityView = memo(function ReplyActivityView({ activity: fallbackActivity, committed, onError, onStop, processMessages = [], toolResults = new Map(), inputStarts = new Map(), refreshToken }: {
   activity: ReplyActivity;
   onStop?: () => void;
   inputStarts?: ReadonlyMap<string, number>;
@@ -130,6 +131,7 @@ export function ReplyActivityView({ activity, committed, onError, onStop, proces
   toolResults?: ReadonlyMap<string, TimelineMessage>;
   onError?: (error: unknown) => void;
 }) {
+  const activity = useLiveReplyActivity(fallbackActivity.handle, fallbackActivity);
   // 展示保留最后草稿直到同 ID 落库；provider 退出预览 scope 不让正文倒退。
   const [lastPreview, setLastPreview] = useState(activity.preview);
   if (activity.preview && activity.preview !== lastPreview) setLastPreview(activity.preview);
@@ -155,7 +157,7 @@ export function ReplyActivityView({ activity, committed, onError, onStop, proces
         : activity.active ? <RichMarkdownWarmup /> : null}
     </div>
   </div>;
-}
+});
 
 /** 正文出字前先把富文本渲染器加载好：否则首段先以纯文本占位显示，渲染器就绪后又从头重打一遍。 */
 function RichMarkdownWarmup() {
@@ -500,10 +502,10 @@ function CompactionBoundaryRow({ boundary, standalone = false }: {
     ? "后台空闲自动压缩"
     : (COMPACTION_TRIGGER_LABELS[boundary.trigger] ?? "自动压缩");
   const lines = useMemo(
-    () => (boundary.summary_preview ?? "").split(/\r?\n/u).map((line) => line.trimEnd()).filter(Boolean),
-    [boundary.summary_preview],
+    () => (open ? (boundary.summary_preview ?? "").split(/\r?\n/u).map((line) => line.trimEnd()).filter(Boolean) : []),
+    [boundary.summary_preview, open],
   );
-  const anchors = useMemo(() => extractCompactionAnchors(lines), [lines]);
+  const anchors = useMemo(() => (open ? extractCompactionAnchors(lines) : []), [lines, open]);
   const activeAnchor = anchors.find((anchor) => anchor.id === activeAnchorId) ?? null;
   const activeLine = activeAnchor?.lineIndex ?? null;
   const jumpToAnchor = (anchor: CompactionAnchor) => {
@@ -527,7 +529,7 @@ function CompactionBoundaryRow({ boundary, standalone = false }: {
       </span>
     </button>
     <Disclosure open={open}>
-      <div className="compaction-boundary__detail" role="status">
+      {open ? <div className="compaction-boundary__detail" role="status">
         <div className="compaction-boundary__meta-row">
           <p className="compaction-boundary__meta">
             {triggerLabel} · {boundary.tokens_before.toLocaleString()} → {boundary.tokens_after.toLocaleString()} tokens · 第 {boundary.generation} 代摘要
@@ -568,7 +570,7 @@ function CompactionBoundaryRow({ boundary, standalone = false }: {
             ) : null}
           </div>
         ) : null}
-      </div>
+      </div> : null}
     </Disclosure>
   </div>;
 }
@@ -1353,6 +1355,7 @@ function TimelinePartView({ part, toolResult = false, userInput = false, attachm
 
 function TimelineToolCallRow({ name, arguments: args }: { name: string; arguments: unknown }) {
   const [open, setOpen] = useState(false);
+  const formattedArgs = useMemo(() => (open ? JSON.stringify(args, null, 2) : null), [args, open]);
   return <div className="timeline-details timeline-tool-call" data-disclosure-root="" data-open={open || undefined}>
     <button type="button" className="timeline-details__trigger" data-disclosure-trigger="" aria-expanded={open}
       onClick={() => setOpen((current) => !current)}>
@@ -1360,7 +1363,7 @@ function TimelineToolCallRow({ name, arguments: args }: { name: string; argument
       <span>工具调用 · {name}</span>
     </button>
     <Disclosure open={open}>
-      <pre tabIndex={0}>{JSON.stringify(args, null, 2)}</pre>
+      {open ? <pre tabIndex={0}>{formattedArgs}</pre> : null}
     </Disclosure>
   </div>;
 }
@@ -1690,7 +1693,8 @@ const ThinkingRow = memo(function ThinkingRow({
   const { open, sticky, rowRef, setOpen } = useStickyDisclosure(false);
   const [mounted, setMounted] = useState(false);
   const prefetch = () => setMounted(true);
-  const features = streaming ? null : detectMessageRenderingFeatures(content);
+  const showContent = mounted || open;
+  const features = showContent && !streaming ? detectMessageRenderingFeatures(content) : null;
   const needsRichContent = streaming || features?.math || features?.code;
   const setFindOpen = useCallback((next: boolean) => {
     setMounted(true);
@@ -1706,7 +1710,7 @@ const ThinkingRow = memo(function ThinkingRow({
       <ThinkingRowTrigger content={streaming ? content : ""} findText={content} rowRef={rowRef}
         onPrefetch={prefetch} onFindOpen={setFindOpen} />
       <Disclosure open={open}>
-        {mounted ? <div className="process-content" data-state={open ? "open" : "closed"}>
+        {showContent ? <div className="process-content" data-state={open ? "open" : "closed"}>
           <div className="process-text process-markdown">
             {needsRichContent ? <Suspense fallback={<span className="process-markdown-fallback">{content}</span>}>
               <LazyMessageResponse isAnimating={streaming}>{content}</LazyMessageResponse>
@@ -2223,8 +2227,14 @@ const TaskCard = memo(function TaskCard({ block, task, member = false, onCopyDet
   const view = taskView(block, task);
   const hasDetails = toolHasDetails(block);
   const { open, sticky, rowRef, toggle, setOpen } = useStickyDisclosure(block.status === "output-error");
+  const [mounted, setMounted] = useState(block.status === "output-error");
+  const showDetails = mounted || open || sticky;
   const findText = useCallback(() => toolDetailFindText(block), [block]);
-  const matches = useFindRegion(rowRef, open, findText, setOpen);
+  const setFindOpen = useCallback((next: boolean) => {
+    setMounted(true);
+    setOpen(next);
+  }, [setOpen]);
+  const matches = useFindRegion(rowRef, open, findText, setFindOpen);
   const tooltipId = useId();
   const hover = useTaskHoverCard();
   // 展开后详情已经在眼前，不再浮出摘要。
@@ -2242,7 +2252,7 @@ const TaskCard = memo(function TaskCard({ block, task, member = false, onCopyDet
             aria-describedby={hover.anchor ? tooltipId : undefined} {...hoverProps}
             onFocus={(event) => { if (!open && event.currentTarget.matches(":focus-visible")) hover.show(event.currentTarget); }}
             onBlur={hover.hide}
-            onClick={() => { hover.hide(); toggle(); }}>
+            onClick={() => { setMounted(true); hover.hide(); toggle(); }}>
             {content}
           </button>
         </div>
@@ -2251,7 +2261,7 @@ const TaskCard = memo(function TaskCard({ block, task, member = false, onCopyDet
         onPointerEnter={hover.cancel} onPointerLeave={hover.leave} /> : null}
       {hasDetails ? (
         <Disclosure open={open}>
-          <ToolDetailSurface block={block} open={open || sticky} onCopyDetail={onCopyDetail} className="delegated-detail-surface" />
+          {showDetails ? <ToolDetailSurface block={block} open={showDetails} onCopyDetail={onCopyDetail} className="delegated-detail-surface" /> : null}
         </Disclosure>
       ) : null}
     </div>

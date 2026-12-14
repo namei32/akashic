@@ -11,6 +11,7 @@ import type { DestinationSource } from "./plugin-ui-runtime";
 import { useNavigationPins } from "./use-navigation-pins";
 import { readSessionActivityFrame, useSessionActivity, type SessionHead } from "./use-session-activity";
 import { StreamProjectionStore } from "./stream-projection";
+import { ReplyActivityStore } from "./reply-activity-store";
 import { canProjectWebStreamWithoutRoot, publishWebStreamChanges } from "./web-stream-projection";
 import { isGeneratingChatStatus, replyChatStatus, type ChatStatus } from "./web-chat-status";
 import { captureSessionReading } from "./desktop-auto-scroll";
@@ -221,6 +222,7 @@ export function useDesktopChatController() {
     },
   );
   const [streamStore] = useState(() => new StreamProjectionStore<ChatMessage>());
+  const [replyActivityStore] = useState(() => new ReplyActivityStore());
   const [timelineRefresh, setTimelineRefresh] = useState(0);
   const [timelineMessages, setTimelineState] = useState<TimelineMessage[]>([]);
   const timelineRef = useRef<TimelineMessage[]>([]);
@@ -719,11 +721,16 @@ export function useDesktopChatController() {
                     } else if (frame.type === "reply.status") {
                       // 这一轮可能装了带界面的插件：回复结束时核对目录，附件随后换成插件卡片。
                       const settled = replyActivitiesRef.current.length > 0 && frame.items.length === 0;
+                      const structural = replyActivityStore.publish(frame.items);
+                      const availableChanged = replyAvailableRef.current !== frame.available;
                       replyActivitiesRef.current = frame.items;
                       if (settled) recheckWebPluginCatalog();
-                      setReplyActivities(frame.items);
-                      setReplyAvailable(frame.available);
-                      if (statusLiveRef.current !== "uploading") setStatusLive(replyChatStatus(frame.items, messagesRef.current.length + Number(sendRequestRef.current !== null), timelineRef.current, frame.available));
+                      if (structural) setReplyActivities(frame.items);
+                      if (availableChanged) setReplyAvailable(frame.available);
+                      if (statusLiveRef.current !== "uploading") {
+                        const nextStatus = replyChatStatus(frame.items, messagesRef.current.length + Number(sendRequestRef.current !== null), timelineRef.current, frame.available);
+                        if (nextStatus !== statusLiveRef.current) setStatusLive(nextStatus);
+                      }
                     }
                     return;
                   }
@@ -806,6 +813,7 @@ export function useDesktopChatController() {
           }
           console.warn("[chat-ui] ws close", { code: event.code, reason: event.reason });
           replyActivitiesRef.current = [];
+          replyActivityStore.clear();
           disconnectSessionActivity();
           setReplyActivities([]);
           setReplyAvailable(null);
@@ -829,7 +837,7 @@ export function useDesktopChatController() {
     // 兜底:finally/catch 内部一旦抛错(如组件已卸载后的 setState 边界),不外泄成 unhandled rejection。
     void run().catch((error) => console.error("[chat-ui] connection loop escaped", error));
     return first;
-  }, [cacheSessionTail, closeConnection, disconnectSessionActivity, loadMessagesSafely, scheduleSessionsRefresh,
+  }, [cacheSessionTail, closeConnection, disconnectSessionActivity, loadMessagesSafely, replyActivityStore, scheduleSessionsRefresh,
     receiveSessionActivity, reportError, setFollowAfter, setMessages, setReplyAvailable, setStatusLive, setTimelineMessages]);
 
   // 手机从后台回来或网络切换后，旧连接常常已经半开；立刻探测一次，不等下一轮心跳。
@@ -950,7 +958,8 @@ export function useDesktopChatController() {
       tailRequestsRef.current.forEach((request) => request.controller.abort());
       window.clearTimeout(deletedNoticeTimerRef.current);
       window.clearTimeout(sessionsRefreshTimerRef.current ?? undefined);
-  }, []);
+      replyActivityStore.clear();
+  }, [replyActivityStore]);
 
   // 插件目录只属于界面注册表，不依赖聊天就绪：挂载就加载，侧栏分组的本机快照不必再等 /api/shell/state 这一趟。
   useEffect(() => {
@@ -1230,6 +1239,7 @@ export function useDesktopChatController() {
     setActiveSessionDeleted(false);
     setFollowAfter(null);
     replyActivitiesRef.current = [];
+    replyActivityStore.clear();
     setReplyActivities([]);
     setReplyAvailable(null);
     setHistoryThroughSeq(null);
@@ -1243,7 +1253,7 @@ export function useDesktopChatController() {
     setNewChatGroup(null);
     // 空白页仍订阅侧栏摘要；旧会话已清空，重连不会继续跟随旧正文。
     if (!keepSocket) connect();
-  }, [closeConnection, connect, setFollowAfter, setMessages, setReplyAvailable, setTimelineMessages]);
+  }, [closeConnection, connect, replyActivityStore, setFollowAfter, setMessages, setReplyAvailable, setTimelineMessages]);
 
   const startGroupChat = useCallback((ref: GroupRef) => {
     startNewChat();
@@ -1293,6 +1303,7 @@ export function useDesktopChatController() {
     const cachedFresh = cached !== undefined && (Date.now() - cached.fetchedAt < SESSION_TAIL_FRESH_MS || headUnchanged);
     setFollowAfter(cached?.throughSeq ?? null);
     replyActivitiesRef.current = [];
+    replyActivityStore.clear();
     setReplyActivities([]);
     setReplyAvailable(null);
     setStatusLive("idle");
@@ -1313,7 +1324,7 @@ export function useDesktopChatController() {
       });
     // 新鲜快照跳过了分页拉取，仍需恢复 WebSocket 增量跟随。
     if (cachedFresh) followSession(socketRef.current ?? connectRef.current?.() ?? null, sessionId, cached.throughSeq);
-  }, [closeConnection, loadMessages, reportError, reportHistoryError, setFollowAfter, setMessages, setTimelineMessages, setReplyAvailable, setStatusLive, surface, sessions, navigationPins.sessions]);
+  }, [closeConnection, loadMessages, replyActivityStore, reportHistoryError, setFollowAfter, setMessages, setTimelineMessages, setReplyAvailable, setStatusLive, surface, sessions, navigationPins.sessions]);
 
   // 有本机快照的直达会话不等 chatReady：先按快照显示，尾页读取已由 prefetchSessionTail 发出。
   useEffect(() => {
@@ -1464,16 +1475,17 @@ export function useDesktopChatController() {
     setError("");
     closeConnection();
     replyActivitiesRef.current = [];
+    replyActivityStore.clear();
     setReplyActivities([]);
     setReplyAvailable(null);
     const sessionId = activeSessionRef.current;
     if (sessionId && timelineRef.current.length) void loadMessagesSafely(sessionId);
     else connect();
     void loadSessionsSafely();
-  }, [closeConnection, connect, loadMessagesSafely, loadSessionsSafely, setReplyAvailable]);
+  }, [closeConnection, connect, loadMessagesSafely, loadSessionsSafely, replyActivityStore, setReplyAvailable]);
 
   return {
-    surface, sidebarSessions, activeSessionId, pendingSessionId, chatReady, messages, timelineMessages, timelineRefresh, replyActivities, replyAvailable, status,
+    surface, sidebarSessions, activeSessionId, pendingSessionId, chatReady, messages, timelineMessages, timelineRefresh, replyActivities, replyActivityStore, replyAvailable, status,
     streamStore, messageElementsRef, copiedMessageId, shellState, stopPending,
     canSend, sendProblem, draftKey: activeSessionId || `new:${newChatGroup ? groupKey(newChatGroup) : ""}`,
     historyHasMore, historyLoading, historyLoadingOlder, loadOlderMessages, historyWindow, sessionRequested: requestedSessionId !== "",

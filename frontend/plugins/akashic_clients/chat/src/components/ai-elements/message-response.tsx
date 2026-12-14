@@ -15,11 +15,51 @@ import MarkdownRender, {
 import "markstream-react/index.px.css";
 import { useReducedMotion } from "motion/react";
 import { CODE_BLOCK_OPTIONS, CODE_BLOCK_PROPS, FootnoteSource, ReadingCode, ReadingFootnote, ReadingFootnoteAnchor, ReadingFootnoteReference, ReadingInlineCode, ReadingLink, ReadingList, ReadingParagraph, ReadingTable, footnoteLookup } from "@/markdown-reading-nodes";
-import type { MarkdownIt } from "stream-markdown-parser";
+import {
+  getMarkdown,
+  parseMarkdownToStructure,
+  type MarkdownIt,
+  type ParseOptions,
+  type ParsedNode,
+} from "stream-markdown-parser";
 import { mightContainMath, preloadMath, ReadingMath, type MathNode } from "@/reading-math";
 
 function configureMessageMarkdown(markdown: MarkdownIt) {
   return configureReadingMarkdown(configureKaomojiMarkdown(configureCjkEmphasis(markdown)));
+}
+
+// 必须保持模块级稳定引用：markstream 的 NodeRenderer 按 parseOptions 依赖重建 MarkdownIt 与插件链，
+// 传内联对象会让每帧流式更新都丢弃 WeakMap 解析缓存并打断顶层稳定节点复用。
+const PARSE_OPTIONS: ParseOptions = { reuseStableTopLevelNodes: true };
+const SETTLED_PARSE_OPTIONS: ParseOptions = { final: true };
+const SETTLED_NODE_CACHE_LIMIT = 128;
+const SETTLED_NODE_CACHE_MAX_CHARS = 65_536;
+
+let settledMarkdownParser: MarkdownIt | null = null;
+const settledNodeCache = new Map<string, ParsedNode[]>();
+
+function getSettledMarkdownParser(): MarkdownIt {
+  settledMarkdownParser ??= configureMessageMarkdown(getMarkdown("settled-message"));
+  return settledMarkdownParser;
+}
+
+/** 落定消息复用单一 MarkdownIt 实例并缓存顶层 ParsedNode[]，切会话与重挂载直接 O(1) 命中。 */
+function parseSettledMarkdownNodes(content: string): ParsedNode[] | null {
+  if (!content) return [];
+  if (content.length > SETTLED_NODE_CACHE_MAX_CHARS) return null;
+  const cached = settledNodeCache.get(content);
+  if (cached) {
+    settledNodeCache.delete(content);
+    settledNodeCache.set(content, cached);
+    return cached;
+  }
+  const nodes = parseMarkdownToStructure(content, getSettledMarkdownParser(), SETTLED_PARSE_OPTIONS);
+  settledNodeCache.set(content, nodes);
+  if (settledNodeCache.size > SETTLED_NODE_CACHE_LIMIT) {
+    const oldest = settledNodeCache.keys().next().value;
+    if (oldest !== undefined) settledNodeCache.delete(oldest);
+  }
+  return nodes;
 }
 
 export interface MessageResponseProps {
@@ -108,9 +148,6 @@ const STREAM_PACE = {
   maxCharsPerCommit: 200,
 };
 
-// 外层放字后输入已经连续，渲染器只需紧跟：延迟压到一帧量级，避免两层平滑叠出 0.3 秒滞后。
-const PACED_STREAM = { ...STREAM_PACE, targetLatencyMs: 50, catchUpLatencyMs: 50, startDelayMs: 0 };
-
 /** Render complete or append-only Markdown with Markstream's incremental parser. */
 export const MessageResponse = memo(function MessageResponse({
   children,
@@ -123,6 +160,11 @@ export const MessageResponse = memo(function MessageResponse({
   const theme = useTheme();
   // 脚注正文按同一原文的完整 GFM 解析取（见 ReadingFootnote）：生成中不提供，落定后惰性解析一次。
   const footnotes = useMemo(() => isAnimating ? null : footnoteLookup(children), [children, isAnimating]);
+  // 落定消息直接传缓存的 ParsedNode[]；流式或超大正文仍走增量 content 通道。
+  const settledNodes = useMemo(
+    () => (isAnimating ? null : parseSettledMarkdownNodes(children)),
+    [children, isAnimating],
+  );
   // 第一个 $ 出现就开始加载 KaTeX 与字体，等公式闭合时已经能直接排版。
   const hasMath = mightContainMath(children);
   useEffect(() => { if (hasMath) void preloadMath(); }, [hasMath]);
@@ -131,13 +173,14 @@ export const MessageResponse = memo(function MessageResponse({
       onClickCapture={jumpToFootnote}>
       <FootnoteSource.Provider value={footnotes}>
       <MarkdownRender
-        content={children}
+        content={settledNodes === null ? children : undefined}
+        nodes={settledNodes ?? undefined}
         isDark={theme.colorScheme === "dark"}
         final={!isAnimating}
         fade={isAnimating && !reducedMotion}
         typewriter={false}
-        smoothStreaming={isAnimating && !reducedMotion}
-        smoothStreamingOptions={paced ? PACED_STREAM : STREAM_PACE}
+        smoothStreaming={isAnimating && !paced && !reducedMotion}
+        smoothStreamingOptions={STREAM_PACE}
         batchRendering={false}
         maxLiveNodes={0}
         viewportPriority
@@ -147,8 +190,8 @@ export const MessageResponse = memo(function MessageResponse({
         codeBlockOptions={CODE_BLOCK_OPTIONS}
         codeBlockLightTheme="vitesse-light"
         codeBlockDarkTheme="vitesse-dark"
-        parseOptions={{ reuseStableTopLevelNodes: true }}
-        customMarkdownIt={configureMessageMarkdown}
+        parseOptions={PARSE_OPTIONS}
+        customMarkdownIt={settledNodes === null ? configureMessageMarkdown : undefined}
       />
       </FootnoteSource.Provider>
     </div>
