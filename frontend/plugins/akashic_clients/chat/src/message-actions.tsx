@@ -1,12 +1,26 @@
-import type { ReactNode } from "react";
+import { createContext, useContext, type ReactNode } from "react";
 import { Copy, PencilLine, Reply, X } from "lucide-react";
 
 import { CheckGlyph, IconSwap } from "./icon-swap";
+
+/** 仅向需要感知空闲态的轻量叶子按钮提供订阅，避免 status 变化击穿整个历史时间线 memo。 */
+export const ChatIdleContext = createContext(true);
+
+function ReplyActionButton({ requireIdle, onReply }: { requireIdle: boolean; onReply: () => void }) {
+  const idle = useContext(ChatIdleContext);
+  if (requireIdle && !idle) return null;
+  return (
+    <button type="button" onClick={onReply} aria-label="引用此消息">
+      <Reply size={16} aria-hidden="true" />
+    </button>
+  );
+}
 
 export type ReplyRole = "user" | "assistant";
 
 export function SharedMessageActions({
   canReply,
+  requireIdle = false,
   canCopy,
   copied,
   onReply,
@@ -15,6 +29,8 @@ export function SharedMessageActions({
   extra,
 }: {
   canReply: boolean;
+  /** 由 ChatIdleContext 决定空闲时才渲染引用按钮，避免父列表随 status 整棵重渲染。 */
+  requireIdle?: boolean;
   canCopy: boolean;
   copied: boolean;
   onReply: () => void;
@@ -32,11 +48,7 @@ export function SharedMessageActions({
           <PencilLine size={16} aria-hidden="true" />
         </button>
       ) : null}
-      {canReply ? (
-        <button type="button" onClick={onReply} aria-label="引用此消息">
-          <Reply size={16} aria-hidden="true" />
-        </button>
-      ) : null}
+      {canReply ? <ReplyActionButton requireIdle={requireIdle} onReply={onReply} /> : null}
       {canCopy ? (
         <button className={copied ? "copied" : ""} type="button" onClick={onCopy} aria-label={copied ? "已复制" : "复制消息"}>
           <IconSwap state={copied} a={<Copy size={16} aria-hidden="true" />} b={<CheckGlyph />} />

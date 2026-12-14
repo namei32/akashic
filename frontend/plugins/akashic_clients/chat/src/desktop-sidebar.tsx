@@ -107,7 +107,7 @@ const SEARCH_HIGHLIGHT = "sidebar-search";
 const NAVIGATION_ROW = "button.conversation-session, button.group-session, button.navigation-group__open";
 
 function isUsableNavigationRow(row: HTMLButtonElement): boolean {
-  return !row.disabled && row.offsetParent !== null && !row.closest("[inert], [aria-hidden='true']");
+  return !row.disabled && !row.hidden && !row.closest("[hidden], [inert], [aria-hidden='true']");
 }
 
 // 侧栏里可见、可用的导航行主按钮，按文档顺序：置顶、插件分组（含组内会话）、最近会话。
@@ -627,14 +627,17 @@ export const DesktopSidebar = memo(function DesktopSidebar({
     for (const session of sortedSessions) {
       const key = groupOf(session);
       if (!key) continue;
-      byGroup.set(key, [...byGroup.get(key) ?? [], {
+      let list = byGroup.get(key);
+      if (!list) { list = []; byGroup.set(key, list); }
+      list.push({
         id: session.id, title: session.title, active: surface === "chat" && session.active, status: session.status,
         pinned: pinnedSessions.has(session.id), hidden: hiddenIds?.has(session.id) || undefined,
-      }]);
+      });
     }
     for (const [key, items] of byGroup) byGroup.set(key, [...items.filter((item) => item.pinned), ...items.filter((item) => !item.pinned)]);
     return byGroup;
   }, [sortedSessions, groupOf, surface, pinnedSessions, hiddenIds]);
+  const sessionById = useMemo(() => new Map(allSessions.map((session) => [session.id, session])), [allSessions]);
   const pinnedGroups = new Set(navigationPins.pins.filter((pin) => pin.kind !== "session").map((pin) => groupKey({ dimension: pin.kind, id: pin.id })));
   const visibleGroup = (key: string, label: string) => !needle || label.toLowerCase().includes(needle)
     || Boolean(sessionsByGroup.get(key)?.some((item) => !item.hidden));
@@ -649,7 +652,7 @@ export const DesktopSidebar = memo(function DesktopSidebar({
       const known = knownGroups.get(key);
       if (known) return visibleGroup(key, known.group.label);
     } else {
-      const session = allSessions.find((item) => item.id === pin.id);
+      const session = sessionById.get(pin.id);
       // 分组里的会话置顶在自己的文件夹内，不进全局置顶区；分组已不在时仍按普通置顶显示。
       if (session && groupOf(session)) return false;
       if (session) {
@@ -659,7 +662,6 @@ export const DesktopSidebar = memo(function DesktopSidebar({
     return pin.id.toLowerCase().includes(needle);
   });
   const hasMatches = visibleRecentCount > 0 || sectionGroups.some((items) => items.length > 0) || visiblePins.length > 0;
-  const sessionById = useMemo(() => new Map(allSessions.map((session) => [session.id, session])), [allSessions]);
   // 行 memo 需要稳定身份：navigationPins 对象每渲染新建，只取字段级依赖。
   const { ready: pinsReady, pending: pinsPending, setPinned } = navigationPins;
   const pinAction = useCallback((pin: NavigationPin, pinned: boolean): NavigationRowAction[] => [{

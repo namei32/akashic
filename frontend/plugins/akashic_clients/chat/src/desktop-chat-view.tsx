@@ -14,6 +14,7 @@ import { ThinkingPlaceholder } from "./thinking-placeholder";
 import { DesktopComposer, type ComposerApi } from "./desktop-composer";
 import { onWorkbenchQuote } from "./shell-workbench";
 import { DesktopConversationMessages, DesktopTimelineMessages, messageDayKey, withoutLeadingOrphanResults } from "./desktop-conversation";
+import { ChatIdleContext } from "./message-actions";
 import { MediaGalleryViewer, ReplyActivityView } from "./message-view";
 import { MessageSquarePlus } from "lucide-react";
 import { ThreadFind, useThreadFind } from "./thread-find";
@@ -103,6 +104,9 @@ export function DesktopChatView({ controller }: DesktopChatViewProps) {
   }, [withdrawSteer, reportError]);
   // 本轮停下后定时核对仍挂着的插话：服务端还暂存（等不到下一步）或重启丢失的才退回输入框。
   const generating = isGeneratingChatStatus(status);
+  const chatIdle = status === "idle";
+  const chatIdleRef = useRef(chatIdle);
+  useLayoutEffect(() => { chatIdleRef.current = chatIdle; }, [chatIdle]);
   useEffect(() => {
     if (generating || !steers.length) return;
     const timer = window.setTimeout(returnSteers, STEER_SETTLE_MS);
@@ -208,9 +212,11 @@ export function DesktopChatView({ controller }: DesktopChatViewProps) {
                   loading={historyWindow ? historyWindow.loadingOlder : historyLoadingOlder}
                   onLoadOlder={() => (historyWindow ? controller.historyWindow.loadOlder() : loadOlderMessages()).catch(reportError)}
                 />
-                <DesktopTimelineMessages messages={pagedTimeline} activities={shownActivities} replySynced={replyAvailable !== null} refresh={controller.timelineRefresh} status={status}
-                  messageElementsRef={messageElementsRef} copiedMessageId={copiedMessageId}
-                  onReply={replyTo} onEditInput={editInput} onRetry={retryTurn} onAbandon={abandonTurn} onCopied={handleCopiedMessage} onError={reportError} />
+                <ChatIdleContext.Provider value={chatIdle}>
+                  <DesktopTimelineMessages messages={pagedTimeline} activities={shownActivities} replySynced={replyAvailable !== null} refresh={controller.timelineRefresh} idleRef={chatIdleRef}
+                    messageElementsRef={messageElementsRef} copiedMessageId={copiedMessageId}
+                    onReply={replyTo} onEditInput={editInput} onRetry={retryTurn} onAbandon={abandonTurn} onCopied={handleCopiedMessage} onError={reportError} />
+                </ChatIdleContext.Provider>
                 {historyWindow ? <HistoryWindowEnd loading={historyWindow.loadingNewer}
                   onLoadNewer={() => controller.historyWindow.loadNewer().catch(reportError)}
                   onLatest={controller.historyWindow.close} /> : <>

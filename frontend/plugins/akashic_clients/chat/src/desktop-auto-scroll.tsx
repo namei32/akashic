@@ -175,15 +175,12 @@ export function DesktopAutoScroll({
     });
     const main = scroller.closest(".chat-main");
     const heading = main?.querySelector(".conversation-heading");
-    const mainMutation = main ? new MutationObserver(schedule) : null;
-    mainMutation?.observe(main!, { attributes: true, attributeFilter: ["class"] });
     content.addEventListener("transitionend", schedule);
     heading?.addEventListener("transitionend", schedule);
     return () => {
       window.cancelAnimationFrame(frame);
       resizeObserver.disconnect();
       contentMutation.disconnect();
-      mainMutation?.disconnect();
       content.removeEventListener("transitionend", schedule);
       heading?.removeEventListener("transitionend", schedule);
     };
@@ -236,7 +233,7 @@ function readingTopInset(scroller: HTMLElement): number {
   const main = scroller.closest(".chat-main");
   const heading = main?.querySelector<HTMLElement>(".conversation-heading");
   const geomCovered = heading ? heading.getBoundingClientRect().bottom - scroller.getBoundingClientRect().top : 0;
-  const cssCovered = main ? parseFloat(getComputedStyle(main).getPropertyValue("--heading-cover")) || 0 : 0;
+  const cssCovered = main && chatLayout().narrow && !main.classList.contains("is-empty") && !main.classList.contains("is-reading") ? 57 : 0;
   return Math.max(0, geomCovered, cssCovered) + 8;
 }
 
@@ -627,7 +624,11 @@ interface ReadingPosition {
 // 本标签页内每个会话读到哪里；贴近底部时不记，回来照常贴底。按最近使用保留 50 个会话并同步到 sessionStorage。
 const READING_POSITIONS_KEY = "akashic.chat.reading-positions";
 const READING_POSITIONS_LIMIT = 50;
+const READING_PERSIST_DEBOUNCE_MS = 500;
 const readingPositions = loadReadingPositions();
+let readingPersistTimer = 0;
+let readingPersistDirty = false;
+let readingPageHideBound = false;
 
 function loadReadingPositions(): Map<string, ReadingPosition> {
   const map = new Map<string, ReadingPosition>();
@@ -652,6 +653,9 @@ function loadReadingPositions(): Map<string, ReadingPosition> {
 }
 
 function persistReadingPositions(): void {
+  if (readingPersistTimer) { window.clearTimeout(readingPersistTimer); readingPersistTimer = 0; }
+  if (!readingPersistDirty) return;
+  readingPersistDirty = false;
   try {
     if (readingPositions.size === 0) window.sessionStorage.removeItem(READING_POSITIONS_KEY);
     else window.sessionStorage.setItem(READING_POSITIONS_KEY, JSON.stringify([...readingPositions.entries()]));
@@ -660,19 +664,31 @@ function persistReadingPositions(): void {
   }
 }
 
+function schedulePersistReadingPositions(): void {
+  readingPersistDirty = true;
+  if (!readingPageHideBound && typeof window !== "undefined") {
+    readingPageHideBound = true;
+    window.addEventListener("pagehide", persistReadingPositions);
+  }
+  if (readingPersistTimer) window.clearTimeout(readingPersistTimer);
+  readingPersistTimer = window.setTimeout(persistReadingPositions, READING_PERSIST_DEBOUNCE_MS);
+}
+
 function rememberReading(sessionId: string, position: ReadingPosition): void {
+  const prev = readingPositions.get(sessionId);
+  if (prev && prev.id === position.id && prev.seq === position.seq && Math.abs(prev.offset - position.offset) < 0.5) return;
   readingPositions.delete(sessionId);
   readingPositions.set(sessionId, position);
   if (readingPositions.size > READING_POSITIONS_LIMIT) {
     const oldest = readingPositions.keys().next().value;
     if (oldest !== undefined) readingPositions.delete(oldest);
   }
-  persistReadingPositions();
+  schedulePersistReadingPositions();
 }
 
 function forgetReading(sessionId: string): void {
   if (!readingPositions.delete(sessionId)) return;
-  persistReadingPositions();
+  schedulePersistReadingPositions();
 }
 
 // 阅读区顶缘下的第一条可见消息：按文档顺序二分定位，不受窄屏抽屉、浮层或消息间隙遮挡影响。
@@ -1060,14 +1076,20 @@ export function SessionReadingMemory({
       snapshotReading(scroller, sessionId);
     };
     const onScroll = () => { if (!frame) frame = window.requestAnimationFrame(record); };
-    const onHide = () => { if (document.visibilityState === "hidden") record(); };
+    const flushNow = () => {
+      if (frame) { window.cancelAnimationFrame(frame); record(); }
+      persistReadingPositions();
+    };
+    const onHide = () => { if (document.visibilityState === "hidden") flushNow(); };
     scroller.addEventListener("scroll", onScroll, { passive: true });
-    window.addEventListener("pagehide", record);
+    scroller.addEventListener("scrollend", flushNow, { passive: true });
+    window.addEventListener("pagehide", flushNow);
     document.addEventListener("visibilitychange", onHide);
     return () => {
       window.cancelAnimationFrame(frame);
       scroller.removeEventListener("scroll", onScroll);
-      window.removeEventListener("pagehide", record);
+      scroller.removeEventListener("scrollend", flushNow);
+      window.removeEventListener("pagehide", flushNow);
       document.removeEventListener("visibilitychange", onHide);
     };
   }, [ready, scrollRef, sessionId]);

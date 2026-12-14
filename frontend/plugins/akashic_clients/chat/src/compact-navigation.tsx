@@ -1,6 +1,6 @@
 import { Menu } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
-import { Dialog, DialogContent, DialogTitle } from "./components/ui/dialog";
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { useExitPresence } from "./presence";
 import { DesktopSidebar, type DesktopSidebarProps } from "./desktop-sidebar";
 import { GroupFormDialog, type GroupFormRequest } from "./navigation-groups";
@@ -8,20 +8,24 @@ import { DestinationFormDialog } from "./navigation-destinations";
 import type { DestinationForm } from "@akashic/chat-ui-v1";
 import { reportShellOverlay } from "./shell-rail-actions";
 import { chatLayerOpen, keyForChat } from "./chat-host";
-import { chatLayout, subscribeChatLayout } from "./chat-layout";
+import { chatLayout, chatPortalRoot, subscribeChatLayout } from "./chat-layout";
 import { useSidebarPanelAlert } from "./sidebar-panels";
 
 // 与 styles.css 紧凑外壳媒体块同一条件：不再满足时常驻侧栏回来，抽屉没有存在的理由。
 
 const shown = (element: HTMLElement | null): element is HTMLElement => element !== null && element.isConnected && element.getClientRects().length > 0;
+const DRAWER_FOCUSABLE = "a[href], button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex='-1'])";
+const DRAWER_SUB_LAYERS = "[role='menu'], [role='listbox'], [data-radix-popper-content-wrapper]";
 
 /** Expose the desktop navigation contract as a modal drawer on narrow viewports. */
-export function CompactNavigation(props: DesktopSidebarProps) {
+export const CompactNavigation = memo(function CompactNavigation(props: DesktopSidebarProps) {
   const [open, setOpen] = useState(false);
   const drawer = useExitPresence(open, 260);
   const [formRequest, setFormRequest] = useState<GroupFormRequest | null>(null);
   const [destinationForm, setDestinationForm] = useState<DestinationForm | null>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const titleId = useId();
   // 分组对话框不叠在抽屉上：先关抽屉，关完再打开。
   const formAfterClose = useRef<GroupFormRequest | null>(null);
   // 插件面板同理：底部抽屉等导航抽屉关完、焦点处理完再弹出。
@@ -75,6 +79,51 @@ export function CompactNavigation(props: DesktopSidebarProps) {
     reportShellOverlay(true);
     return () => reportShellOverlay(false);
   }, [overlayOpen]);
+  // 必要 effect：轻量模态隔离（仅标 .chat-shell 为 inert/aria-hidden，替代 react-remove-scroll 注入 <style> 重算整页）与焦点往返。
+  useLayoutEffect(() => {
+    if (!open) return;
+    const trigger = triggerRef.current;
+    const shell = trigger?.closest<HTMLElement>(".chat-shell") ?? null;
+    if (shell) { shell.inert = true; shell.setAttribute("aria-hidden", "true"); }
+    const dialog = dialogRef.current;
+    if (dialog) {
+      if (searchOnOpen.current) {
+        searchOnOpen.current = false;
+        (dialog.querySelector<HTMLInputElement>(".chat-sidebar__search input") ?? dialog).focus({ preventScroll: true });
+      } else dialog.focus({ preventScroll: true });
+    }
+    return () => {
+      if (shell) { shell.inert = false; shell.removeAttribute("aria-hidden"); }
+      if (!trigger?.isConnected) return;
+      if (formAfterClose.current) { setFormRequest(formAfterClose.current); formAfterClose.current = null; }
+      else if (actionAfterClose.current) { trigger.focus({ preventScroll: true }); actionAfterClose.current(); actionAfterClose.current = null; }
+      else {
+        const composer = document.querySelector<HTMLElement>(".chat-main .composer textarea");
+        [returnFocus.current, trigger, composer].find(shown)?.focus({ preventScroll: true });
+      }
+      returnFocus.current = null;
+    };
+  }, [open]);
+  // 必要 effect：抽屉打开期间处理 Escape 关闭与 Tab 焦点环。
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || chatLayerOpen(DRAWER_SUB_LAYERS)) return;
+      if (event.key === "Escape") {
+        if (event.target instanceof HTMLInputElement && dialogRef.current?.contains(event.target) && event.target.value) return;
+        event.preventDefault(); setOpen(false);
+      } else if (event.key === "Tab" && dialogRef.current) {
+        const focusable = [...dialogRef.current.querySelectorAll<HTMLElement>(DRAWER_FOCUSABLE)].filter(shown);
+        if (!focusable.length) { event.preventDefault(); dialogRef.current.focus({ preventScroll: true }); return; }
+        const first = focusable[0], last = focusable[focusable.length - 1], active = document.activeElement as HTMLElement | null;
+        const outside = !active || !dialogRef.current.contains(active);
+        if (event.shiftKey && (outside || active === first || active === dialogRef.current)) { event.preventDefault(); last.focus(); }
+        else if (!event.shiftKey && (outside || active === last)) { event.preventDefault(); first.focus(); }
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [open]);
 
   return <>
     <button ref={triggerRef} className="compact-navigation-trigger" type="button" data-alert={panelAlert || undefined}
@@ -84,41 +133,14 @@ export function CompactNavigation(props: DesktopSidebarProps) {
     }}>
       <Menu aria-hidden="true" size={20} />
     </button>
-    <Dialog open={open} onOpenChange={setOpen}>
-      {drawer.present ? <DialogContent
-        forceMount
-        animated={false}
-        className="compact-navigation-dialog"
-        overlayClassName="compact-navigation-overlay"
-        showCloseButton={false}
-        inert={!open ? true : undefined}
-        onTransitionEnd={drawer.onTransitionEnd}
-        onOpenAutoFocus={(event) => {
-          if (!searchOnOpen.current) return;
-          searchOnOpen.current = false;
-          const search = event.currentTarget instanceof HTMLElement ? event.currentTarget.querySelector<HTMLInputElement>(".chat-sidebar__search input") : null;
-          if (!search) return;
-          event.preventDefault();
-          search.focus();
-        }}
-        onCloseAutoFocus={(event) => {
-          event.preventDefault();
-          if (formAfterClose.current) {
-            setFormRequest(formAfterClose.current);
-            formAfterClose.current = null;
-          } else if (actionAfterClose.current) {
-            triggerRef.current?.focus({ preventScroll: true });
-            actionAfterClose.current();
-            actionAfterClose.current = null;
-          } else {
-            // 打开期间拉宽离开紧凑断点时原目标可能已隐藏：依次退到打开按钮、输入框。
-            const composer = document.querySelector<HTMLElement>(".chat-main .composer textarea");
-            [returnFocus.current, triggerRef.current, composer].find(shown)?.focus({ preventScroll: true });
-          }
-          returnFocus.current = null;
-        }}
-      >
-        <DialogTitle className="sr-only">Akashic 导航</DialogTitle>
+    {drawer.present ? createPortal(<>
+      <div data-chat-modal="" data-state={open ? "open" : "closed"} aria-hidden="true"
+        className="ak-dialog-overlay fixed inset-0 z-50 !animate-none compact-navigation-overlay"
+        onPointerDown={(event) => event.preventDefault()} onClick={() => setOpen(false)} />
+      <div ref={dialogRef} role="dialog" aria-modal="true" aria-labelledby={titleId} tabIndex={-1}
+        data-state={open ? "open" : "closed"} inert={!open ? true : undefined}
+        className="fixed z-50 compact-navigation-dialog" onTransitionEnd={drawer.onTransitionEnd}>
+        <h2 id={titleId} className="sr-only">Akashic 导航</h2>
         <DesktopSidebar
           {...props}
           compactDrawer
@@ -143,12 +165,12 @@ export function CompactNavigation(props: DesktopSidebarProps) {
           onOpenPanels={afterClose}
           onRailAction={afterClose}
         />
-      </DialogContent> : null}
-    </Dialog>
+      </div>
+    </>, chatPortalRoot()) : null}
     {destinationForm && props.destination?.source ? <DestinationFormDialog source={props.destination.source} form={destinationForm}
       controls={{ reload: props.destination.reload, open: props.destination.open, openForm: setDestinationForm }}
       onClose={() => { setDestinationForm(null); props.destination?.reload(); }} /> : null}
     {formRequest && navigationGroups ? <GroupFormDialog request={formRequest} groups={navigationGroups}
       onClose={() => setFormRequest(null)} onCloseFocus={() => triggerRef.current?.focus()} /> : null}
   </>;
-}
+});

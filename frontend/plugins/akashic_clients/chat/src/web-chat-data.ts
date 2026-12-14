@@ -135,21 +135,42 @@ export function writeSessionsSnapshot(rows: readonly SessionRow[]): void {
 // 当前会话最近读到的尾页原文记在本机，只留一份：重新打开页面先显示它，同时照常读最新尾页。
 const TAIL_SNAPSHOT_KEY = "akashic.chat.session-tail.v1";
 const TAIL_SNAPSHOT_MAX_CHARS = 512 * 1024;
+const TAIL_SNAPSHOT_DEBOUNCE_MS = 1500;
+let tailSnapshotCache: { sessionId: string; payload: unknown } | null | undefined;
+let tailSnapshotDirty = false;
+let tailSnapshotTimer = 0;
+let tailSnapshotBound = false;
 
-export function readTailSnapshot(): { sessionId: string; payload: unknown } | null {
+function flushTailSnapshot(): void {
+  if (tailSnapshotTimer) { window.clearTimeout(tailSnapshotTimer); tailSnapshotTimer = 0; }
+  if (!tailSnapshotDirty || !tailSnapshotCache) { tailSnapshotDirty = false; return; }
+  tailSnapshotDirty = false;
   try {
-    const value: unknown = JSON.parse(localStorage.getItem(TAIL_SNAPSHOT_KEY) ?? "null");
-    const record = recordValue(value);
-    return record && typeof record.sessionId === "string" ? { sessionId: record.sessionId, payload: record.payload } : null;
-  } catch { return null; }
-}
-
-export function writeTailSnapshot(sessionId: string, payload: unknown): void {
-  try {
-    const text = JSON.stringify({ sessionId, payload });
+    const text = JSON.stringify(tailSnapshotCache);
     if (text.length <= TAIL_SNAPSHOT_MAX_CHARS) localStorage.setItem(TAIL_SNAPSHOT_KEY, text);
     else localStorage.removeItem(TAIL_SNAPSHOT_KEY);
   } catch { /* 存储不可用时下次照常等网络 */ }
+}
+
+export function readTailSnapshot(): { sessionId: string; payload: unknown } | null {
+  if (tailSnapshotCache !== undefined) return tailSnapshotCache;
+  try {
+    const value: unknown = JSON.parse(localStorage.getItem(TAIL_SNAPSHOT_KEY) ?? "null");
+    const record = recordValue(value);
+    return (tailSnapshotCache = record && typeof record.sessionId === "string" ? { sessionId: record.sessionId, payload: record.payload } : null);
+  } catch { return (tailSnapshotCache = null); }
+}
+
+export function writeTailSnapshot(sessionId: string, payload: unknown): void {
+  tailSnapshotCache = { sessionId, payload };
+  tailSnapshotDirty = true;
+  if (!tailSnapshotBound && typeof window !== "undefined") {
+    tailSnapshotBound = true;
+    window.addEventListener("pagehide", flushTailSnapshot);
+    document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") flushTailSnapshot(); });
+  }
+  if (tailSnapshotTimer) window.clearTimeout(tailSnapshotTimer);
+  tailSnapshotTimer = window.setTimeout(flushTailSnapshot, TAIL_SNAPSHOT_DEBOUNCE_MS);
 }
 
 // 实时追加的消息行与历史页同一格式：接到快照尾部，重新打开时连刚才这一轮一起显示；只留最近 50 条，游标随之前移。

@@ -1,12 +1,12 @@
 import { focusMessagePart } from "./message-actions";
 import { registerFindNavigation } from "./thread-find";
 import { copyText } from "./copy-text";
-import { timelineVisibleMessages, timelineFailureRetries, timelineToolResults, timelineReplyGroups, timelineAnchorIndexes, timelineInputStarts, timelineSourceKey, timelineSourceRefreshTokens, needsBeforeReasoningFallback, isCompactionBoundaryMessage, type ReplyActivity } from "./message-timeline";
+import { timelineVisibleMessages, timelineFailureRetries, timelineToolResults, timelineReplyGroups, timelineAnchorIndexes, timelineInputStarts, timelineSourceKey, timelineSourceRefreshTokens, isCompactionBoundaryMessage, type ReplyActivity } from "./message-timeline";
 import { userInput, timelineReply, timelineReplyText, timelineText, type TimelineMessage, type TimelineReply } from "./message-timeline";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useStickToBottomContext } from "use-stick-to-bottom";
 
-import { MessageReplyReference, SharedMessageActions } from "./message-actions";
+import { ChatIdleContext, MessageReplyReference, SharedMessageActions } from "./message-actions";
 import { useMessageSelectionActive } from "./message-selection";
 import { PluginUiSlot } from "./plugin-ui-runtime";
 import type { ChatMessage } from "./chat-message";
@@ -335,14 +335,23 @@ function DaySeparator({ label }: { label: string }) {
   return <div className="day-separator" role="separator" aria-label={label}><span>{label}</span></div>;
 }
 
+const RefreshTokensContext = React.createContext<ReadonlyMap<string, string>>(new Map());
+
+function RecallSlot({ origin }: { origin: TimelineMessage }) {
+  const refreshTokens = React.useContext(RefreshTokensContext);
+  return <PluginUiSlot name="turn.before_reasoning"
+    sessionId={origin.session_id} messageId={origin.id} block={{ source: origin.source }}
+    refreshToken={refreshTokens.get(timelineSourceKey(origin))} />;
+}
+
 /** 展示完整日志，引用只定位原消息，不给工具结果补造助手身份。 */
-export const DesktopTimelineMessages = React.memo(function DesktopTimelineMessages({ messages, activities, replySynced, refresh = 0, status, messageElementsRef, copiedMessageId, onReply, onEditInput, onRetry, onAbandon, onCopied, onError }: {
+export const DesktopTimelineMessages = React.memo(function DesktopTimelineMessages({ messages, activities, replySynced, refresh = 0, idleRef, messageElementsRef, copiedMessageId, onReply, onEditInput, onRetry, onAbandon, onCopied, onError }: {
   messages: TimelineMessage[];
   activities: ReplyActivity[];
   /** 本会话的回复状态已同步（收到 reply.status）：之后没有实时活动的未收尾轮次按已结束显示。 */
   replySynced: boolean;
   refresh?: number;
-  status: ChatStatus;
+  idleRef: React.RefObject<boolean>;
   messageElementsRef: React.RefObject<Map<string, HTMLDivElement>>;
   copiedMessageId: string;
   onReply: (reply: TimelineReply) => void;
@@ -358,8 +367,8 @@ export const DesktopTimelineMessages = React.memo(function DesktopTimelineMessag
   const lookupMessage = useCallback((id: string) => byId.get(id), [byId]);
   const swipeReply = useCallback((id: string) => {
     const message = byId.get(id);
-    if (message && status === "idle" && (message.body.kind === "input" || message.body.kind === "output")) onReply(timelineReply(message));
-  }, [byId, onReply, status]);
+    if (message && idleRef.current && (message.body.kind === "input" || message.body.kind === "output")) onReply(timelineReply(message));
+  }, [byId, idleRef, onReply]);
   useNarrowMessageGestures(scrollRef, swipeReply);
   const toolResults = useMemo(() => timelineToolResults(messages), [messages]);
   const groups = useMemo(() => timelineReplyGroups(messages, activities, replySynced), [messages, activities, replySynced]);
@@ -408,10 +417,31 @@ export const DesktopTimelineMessages = React.memo(function DesktopTimelineMessag
     return hosts;
   }, [visibleMessages, groups]);
   const hostedInputs = useMemo(() => new Set([...recallHosts.values()].map((input) => input.id)), [recallHosts]);
-  const recallSlot = (origin: TimelineMessage) => <PluginUiSlot name="turn.before_reasoning"
-    sessionId={origin.session_id} messageId={origin.id} block={{ source: origin.source }}
-    refreshToken={refreshTokens.get(timelineSourceKey(origin))} />;
-  const onNavigate = useCallback((id: string, partIndex?: number) => {
+  const recallSlot = (origin: TimelineMessage) => <RecallSlot origin={origin} />;
+  const beforeReasoningCacheRef = useRef(new WeakMap<TimelineMessage, {
+    host: TimelineMessage | undefined; start: number | undefined; fn: (origin: TimelineMessage) => React.ReactNode;
+  }>());
+  const beforeReasoningFor = (message: TimelineMessage) => {
+    const host = recallHosts.get(message.id);
+    const start = inputStarts.get(timelineSourceKey(message));
+    const cached = beforeReasoningCacheRef.current.get(message);
+    if (cached && cached.host === host && cached.start === start) return cached.fn;
+    const fn = (origin: TimelineMessage) => host ? <RecallSlot origin={host} />
+      : origin.body.kind === "output" && origin.seq < (start ?? Infinity) ? <RecallSlot origin={origin} /> : null;
+    beforeReasoningCacheRef.current.set(message, { host, start, fn });
+    return fn;
+  };
+  const afterAnswerCacheRef = useRef(new WeakMap<TimelineMessage, React.ReactNode>());
+  const afterAnswerFor = (message: TimelineMessage) => {
+    let slot = afterAnswerCacheRef.current.get(message);
+    if (!slot) {
+      slot = <PluginUiSlot name="turn.after_answer" sessionId={message.session_id} messageId={message.id} />;
+      afterAnswerCacheRef.current.set(message, slot);
+    }
+    return slot;
+  };
+  const navigateImplRef = useRef<(id: string, partIndex?: number) => void>(() => {});
+  navigateImplRef.current = (id: string, partIndex?: number) => {
     stopScroll();
     // 指向某一段或已并进别的轮次（没有自己的行）时，交给持有它的那一轮去定位并展开。
     const processOwner = partIndex === undefined && anchorIndexes.has(id) ? undefined
@@ -421,7 +451,8 @@ export const DesktopTimelineMessages = React.memo(function DesktopTimelineMessag
     const row = messageElementsRef.current.get(visibleMessages[index ?? -1]?.id)
       ?? (activity ? document.querySelector<HTMLElement>(`[data-reply-handle="${CSS.escape(activity.handle)}"]`) : null);
     if (row) focusMessagePart(row, id, partIndex);
-  }, [activities, anchorIndexes, groups.completed, groups.inline.leading, messageElementsRef, stopScroll, visibleMessages]);
+  };
+  const onNavigate = useCallback((id: string, partIndex?: number) => navigateImplRef.current(id, partIndex), []);
   // 查找跳到收在别的轮次过程里的消息时，借这里的定位展开持有它的那一轮。
   useEffect(() => {
     registerFindNavigation(onNavigate);
@@ -433,7 +464,7 @@ export const DesktopTimelineMessages = React.memo(function DesktopTimelineMessag
   // 宽度约两页历史：content-visibility 每次解锁都要一帧布局，用户最常滚动的近段不锁更省；
   // 更早的历史仍然锁住，改窗口宽度、开合侧栏时重排的范围有上限。
   const settledFrom = visibleMessages.length - LIVE_TAIL_MESSAGES;
-  return <>{visibleMessages.map((message, index) => {
+  return <RefreshTokensContext.Provider value={refreshTokens}>{visibleMessages.map((message, index) => {
     const compactionBoundary = isCompactionBoundaryMessage(message);
     return <React.Fragment key={message.id}>
     {dayBreaks.has(message.id) ? <DaySeparator label={dayBreaks.get(message.id)!} /> : null}
@@ -448,22 +479,20 @@ export const DesktopTimelineMessages = React.memo(function DesktopTimelineMessag
     <TimelineMessageView message={message} turnStartedAt={turnStarts.get(message.id)} hideBody={groups.hiddenBodies.has(message.id) || groups.moved.has(message.id)} processMessages={groups.completed.get(message.id)} turnOpen={groups.unsettled.has(message.id)}
       inlineReply={groups.inline.outputs.has(message.id)} leadingProcess={groups.inline.leading.get(message.id)}
       hideProcess={groups.moved.has(message.id)} lookupMessage={lookupMessage} toolResults={toolResults} onNavigate={onNavigate} onError={onError}
-      beforeReasoning={compactionBoundary ? undefined : (origin) => recallHosts.has(message.id) ? recallSlot(recallHosts.get(message.id)!)
-        : needsBeforeReasoningFallback(origin, inputStarts) ? recallSlot(origin) : null}
+      beforeReasoning={compactionBoundary ? undefined : beforeReasoningFor(message)}
       afterBody={compactionBoundary ? undefined
-        : message.body.kind === "output" && message.body.finish === "complete" ? <PluginUiSlot
-        name="turn.after_answer" sessionId={message.session_id} messageId={message.id} />
+        : message.body.kind === "output" && message.body.finish === "complete" ? afterAnswerFor(message)
         : message.body.kind === "control" && message.body.action === "failure" ? <FailureRetry
           inputId={failures.retryable.get(message.id)} earlier={failures.earlier.get(message.id)}
-          disabled={status !== "idle"} onRetry={onRetry} /> : undefined} />
-    {isEngineAbandon(message) || failures.abandonable.has(message.id) ? <TimelineAbandon disabled={status !== "idle"} onAbandon={onAbandon} /> : null}
+          onRetry={onRetry} /> : undefined} />
+    {isEngineAbandon(message) || failures.abandonable.has(message.id) ? <TimelineAbandon onAbandon={onAbandon} /> : null}
     {/* 轮次未结束的输出还会接着长，时间与复制等落定后挂在末条上，和实时视图一致。 */}
     {!compactionBoundary && !groups.hiddenBodies.has(message.id) && !groups.moved.has(message.id) && !groups.joined.has(message.id) && !groups.unsettled.has(message.id) ? <div className={`shared-message-meta timeline-meta ${message.body.kind === "input" ? "user" : "assistant"}`}>
       <time dateTime={message.timestamp}>{formatMessageTime(message.timestamp)}</time>
       {message.body.kind === "output" && message.body.finish === "complete" ? <PluginUiSlot
         name="message.meta" sessionId={message.session_id} messageId={message.id} quiet /> : null}
       <SharedMessageActions
-        canReply={status === "idle" && (message.body.kind === "input" || message.body.kind === "output")}
+        canReply={message.body.kind === "input" || message.body.kind === "output"} requireIdle
         canCopy={Boolean(timelineText(message))} copied={copiedMessageId === message.id}
         onReply={() => onReply(timelineReply(message))}
         onEdit={userInput(message) && timelineText(message)
@@ -477,11 +506,11 @@ export const DesktopTimelineMessages = React.memo(function DesktopTimelineMessag
     </div> : null}
   </div>
   </React.Fragment>;
-  })}</>;
+  })}</RefreshTokensContext.Provider>;
 }, (previous, next) => {
   // 草稿正文只更新活动行；身份/活动阶段变化才让稳定输入槽位重新读取事实。
   return previous.messages === next.messages
-    && previous.status === next.status
+    && previous.idleRef === next.idleRef
     && previous.replySynced === next.replySynced
     && previous.refresh === next.refresh
     && previous.messageElementsRef === next.messageElementsRef
@@ -489,6 +518,7 @@ export const DesktopTimelineMessages = React.memo(function DesktopTimelineMessag
     && previous.onReply === next.onReply
     && previous.onEditInput === next.onEditInput
     && previous.onRetry === next.onRetry
+    && previous.onAbandon === next.onAbandon
     && previous.onCopied === next.onCopied
     && previous.onError === next.onError
     && previous.activities.length === next.activities.length
@@ -512,13 +542,13 @@ function isEngineAbandon(message: TimelineMessage): boolean {
 }
 
 /** 放弃之后来源已收尾，界面需要一个不再依赖输入框动作的显式出口。 */
-function TimelineAbandon({ disabled, onAbandon }: {
-  disabled: boolean;
+function TimelineAbandon({ onAbandon }: {
   onAbandon: () => Promise<void>;
 }) {
+  const idle = React.useContext(ChatIdleContext);
   const [pending, setPending] = useState(false);
   return <div className="timeline-failure-actions">
-    <button type="button" disabled={disabled || pending} aria-busy={pending || undefined}
+    <button type="button" disabled={!idle || pending} aria-busy={pending || undefined}
       title="作废本轮未完成的工作，并结算没有回执的工具调用"
       onClick={() => { setPending(true); void onAbandon().finally(() => setPending(false)); }}>
       {pending ? "正在放弃…" : "放弃本轮未完成的工作"}
@@ -527,18 +557,18 @@ function TimelineAbandon({ disabled, onAbandon }: {
 }
 
 /** 失败块的收尾：重跑这一轮的文字按钮，以及收起的此前失败。 */
-function FailureRetry({ inputId, earlier = [], disabled, onRetry }: {
+function FailureRetry({ inputId, earlier = [], onRetry }: {
   inputId?: string;
   earlier?: TimelineMessage[];
-  disabled: boolean;
   onRetry: (inputId: string) => Promise<void>;
 }) {
+  const idle = React.useContext(ChatIdleContext);
   const [pending, setPending] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   if (!inputId && !earlier.length) return null;
   return <>
     {inputId ? <div className="timeline-failure-actions">
-      <button type="button" disabled={disabled || pending} aria-busy={pending || undefined}
+      <button type="button" disabled={!idle || pending} aria-busy={pending || undefined}
         onClick={() => { setPending(true); void onRetry(inputId).finally(() => setPending(false)); }}>
         {pending ? "正在重试…" : "重试"}
       </button>

@@ -1,10 +1,19 @@
-import { useLayoutEffect, useRef, type ReactNode } from "react";
+import { useLayoutEffect, useRef, useSyncExternalStore, type ReactNode } from "react";
 
 // 往返一趟的阅读速度（px/s）与两端停顿（以越界距离折算，见 conversation-navigation.css 的 clamp）。
 const SPEED = 30;
 const OVERSHOOT = 6;
 // 往返滚动靠注册过的 --marquee-pos 插值；不支持注册属性的浏览器自定义属性只会离散跳变，只保留静态渐隐。
 const ANIMATABLE = typeof CSS !== "undefined" && "registerProperty" in CSS;
+// 无悬停的触控设备永远不触发跑马灯，跳过 ResizeObserver 注册与每行宽度量测。
+const NO_HOVER_QUERY = typeof window !== "undefined" && typeof window.matchMedia === "function"
+  ? window.matchMedia("(hover: none)") : null;
+const subscribeNoHover = (onChange: () => void) => {
+  if (!NO_HOVER_QUERY) return () => {};
+  NO_HOVER_QUERY.addEventListener("change", onChange);
+  return () => NO_HOVER_QUERY.removeEventListener("change", onChange);
+};
+const getNoHover = () => NO_HOVER_QUERY?.matches ?? false;
 
 type Measured = { viewport: HTMLElement; content: HTMLElement; still: boolean };
 
@@ -66,12 +75,19 @@ function observer(): ResizeObserver {
 export function MarqueeText({ children, still = false }: { children: ReactNode; still?: boolean }) {
   const viewportRef = useRef<HTMLSpanElement>(null);
   const contentRef = useRef<HTMLSpanElement>(null);
+  const noHover = useSyncExternalStore(subscribeNoHover, getNoHover, () => false);
 
-  // 必要 effect：宽度取决于侧栏拖宽、字体加载、标题改写，只能由 ResizeObserver 观测。
+  // 必要 effect：宽度取决于侧栏拖宽、字体加载、标题改写，只能由 ResizeObserver 观测；触屏设备跳过注册。
   useLayoutEffect(() => {
     const viewport = viewportRef.current;
     const content = contentRef.current;
     if (!viewport || !content) return;
+    if (noHover) {
+      viewport.classList.remove("is-truncated", "is-animatable");
+      viewport.style.removeProperty("--marquee-travel");
+      viewport.style.removeProperty("--marquee-duration");
+      return;
+    }
     const item: Measured = { viewport, content, still };
     const shared = observer();
     for (const element of [viewport, content]) {
@@ -84,7 +100,7 @@ export function MarqueeText({ children, still = false }: { children: ReactNode; 
         shared.unobserve(element);
       }
     };
-  }, [still]);
+  }, [noHover, still]);
 
   return <span ref={viewportRef} className={`marquee${still ? " is-still" : ""}`}>
     <span ref={contentRef} className="marquee__content">{children}</span>

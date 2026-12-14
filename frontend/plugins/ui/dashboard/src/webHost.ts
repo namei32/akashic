@@ -765,6 +765,7 @@ export async function startWebHost(host: HTMLElement): Promise<WebHostSession> {
     }, 500);
   };
   const focus = (): void => { void check(); };
+  const visible = (): void => { if (document.visibilityState === "visible") void check(); };
   retry.onclick = () => {
     if (unauthorized) {
       window.location.assign(loginRedirectUrl());
@@ -777,13 +778,13 @@ export async function startWebHost(host: HTMLElement): Promise<WebHostSession> {
   // 设置面板里的未保存修改会暂缓更换目录；面板关上就立即再核对一次，不必等窗口重新获得焦点。
   window.addEventListener("akashic:settings-closed", focus);
   window.addEventListener("focus", focus);
-  document.addEventListener("visibilitychange", focus);
+  document.addEventListener("visibilitychange", visible);
   return {close: once(() => {
     closed = true; window.clearInterval(timer); notice.remove();
     window.removeEventListener("akashic:configuration-submitted", submitted);
     window.removeEventListener("akashic:settings-closed", focus);
     window.removeEventListener("focus", focus);
-    document.removeEventListener("visibilitychange", focus);
+    document.removeEventListener("visibilitychange", visible);
     session.close();
   })};
 }
