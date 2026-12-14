@@ -48,7 +48,12 @@ from plugins.models.contract import (
 )
 from plugins.ui.contract import PartDisplayProvider, ThinkingDisplay
 
+from .blobs import ModelBlobStore, is_sha256_hex
 from .store import ModelCallReader
+
+_BLOB_THRESHOLD = 4096
+# plugins/jobs 直接读取 model.facts.reminder 确认后台任务通知，含该标记时保持内联。
+_JOB_NOTICE_MARKER = "这是后台执行结果通知，不是用户的新指令。"
 
 ContentRenderer = Callable[[ContentPart], Sequence[Mapping[str, Any]]]
 CallReader = Callable[[str], Mapping[str, Any]]
@@ -115,6 +120,7 @@ def response_facts(
     wire_tool_calls: Mapping[str, Mapping[str, object]] = {},
     content_refs: tuple[tuple[str, int], ...] = (),
     content_transformed: bool = False,
+    blobs: ModelBlobStore | None = None,
 ) -> ContentPart:
     """只保存调用账指针与协议重放所需事实，计费数据仍由 Model store 拥有。"""
     if response.call_record_id is None:
@@ -144,6 +150,14 @@ def response_facts(
             }
         ),
     }
+    if blobs is not None:
+        if reminder is not None and len(reminder.encode("utf-8")) > _BLOB_THRESHOLD and _JOB_NOTICE_MARKER not in reminder:
+            facts["reminder_blob"] = blobs.put(facts.pop("reminder"))
+        if facts["continuation"] is not None:
+            cont_blob = blobs.put_if_large(facts["continuation"], threshold=_BLOB_THRESHOLD)
+            if cont_blob is not None:
+                facts["continuation_blob"] = cont_blob
+                del facts["continuation"]
     if content_refs:
         facts["content_refs"] = content_refs
     if content_transformed:
@@ -173,17 +187,31 @@ def check_tool_rejection(part: ContentPart) -> ContentReferences:
     return ContentReferences()
 
 
+def _check_continuation_object(continuation: object, replay: Mapping[Any, Any] | None) -> None:
+    if not isinstance(continuation, Mapping):
+        raise ValueError("模型 continuation 必须是对象")
+    data = cast(Mapping[str, object], continuation)
+    if (set(data) != {"binding_id", "payload"} or not isinstance(data["binding_id"], str)
+            or not data["binding_id"] or not isinstance(data["payload"], Mapping)):
+        raise ValueError("模型 continuation 无效")
+    if replay is not None and data["binding_id"] != replay["binding_id"]:
+        raise ValueError("continuation 不属于记录中的模型")
+
+
 def check_facts(part: ContentPart) -> ContentReferences:
     """验证存储边界的 replay 数据；它不能包含可执行消息或角色声明。"""
     value = part.value
     if not isinstance(value, Mapping):
         raise ValueError("model.facts 必须是对象")
     value = cast(Mapping[str, object], value)
+    if ("reminder" in value and "reminder_blob" in value) or ("continuation" in value and "continuation_blob" in value):
+        raise ValueError("model.facts 字段无效")
+    normalized = {"reminder" if k == "reminder_blob" else "continuation" if k == "continuation_blob" else k for k in value}
     old_fields = {"call_record_id", "tool_ids", "thinking", "continuation"}
     new_fields = old_fields | {"wire_tool_calls", "reminder"}
     reminder_identity_fields = {"reminder_input_id", "reminder_sha256"}
     optional_fields = {"content_refs", "content_transformed", "generation_rejection", "replay"}
-    if set(value) - optional_fields not in (old_fields, new_fields, new_fields | reminder_identity_fields):
+    if normalized - optional_fields not in (old_fields, new_fields, new_fields | reminder_identity_fields):
         raise ValueError("model.facts 字段无效")
     if "generation_rejection" in value and value["generation_rejection"] not in ("length", "malformed_function_call"):
         raise ValueError("模型生成拒绝类型无效")
@@ -235,37 +263,26 @@ def check_facts(part: ContentPart) -> ContentReferences:
                 or not isinstance(call["arguments"], Mapping)
             ):
                 raise ValueError("wire 工具调用字段无效")
-        if value["reminder"] is not None and not isinstance(value["reminder"], str):
+        if "reminder_blob" in value:
+            if not is_sha256_hex(value["reminder_blob"]):
+                raise ValueError("模型请求 reminder_blob 摘要无效")
+        elif value["reminder"] is not None and not isinstance(value["reminder"], str):
             raise ValueError("模型请求 reminder 必须是文本或 None")
     if "reminder_input_id" in value:
-        reminder = value["reminder"]
-        input_id = value["reminder_input_id"]
-        digest = value["reminder_sha256"]
-        if (
-            not isinstance(reminder, str)
-            or not isinstance(input_id, str)
-            or not input_id
-            or not isinstance(digest, str)
-            or len(digest) != 64
-            or hashlib.sha256(reminder.encode("utf-8")).hexdigest() != digest
-        ):
+        input_id, digest = value["reminder_input_id"], value["reminder_sha256"]
+        if not isinstance(input_id, str) or not input_id or not is_sha256_hex(digest):
             raise ValueError("模型请求 reminder 身份无效")
+        if "reminder" in value:
+            reminder = value["reminder"]
+            if not isinstance(reminder, str) or hashlib.sha256(reminder.encode("utf-8")).hexdigest() != digest:
+                raise ValueError("模型请求 reminder 身份无效")
     if value["thinking"] is not None and not isinstance(value["thinking"], str):
         raise ValueError("模型思考必须是文本或 None")
-    continuation = value["continuation"]
-    if continuation is not None:
-        if not isinstance(continuation, Mapping):
-            raise ValueError("模型 continuation 必须是对象")
-        continuation = cast(Mapping[str, object], continuation)
-        if (
-            set(continuation) != {"binding_id", "payload"}
-            or not isinstance(continuation["binding_id"], str)
-            or not continuation["binding_id"]
-            or not isinstance(continuation["payload"], Mapping)
-        ):
-            raise ValueError("模型 continuation 无效")
-        if replay is not None and continuation["binding_id"] != replay["binding_id"]:
-            raise ValueError("continuation 不属于记录中的模型")
+    if "continuation_blob" in value:
+        if not is_sha256_hex(value["continuation_blob"]):
+            raise ValueError("模型 continuation_blob 摘要无效")
+    elif value["continuation"] is not None:
+        _check_continuation_object(value["continuation"], replay)
     return ContentReferences()
 
 
@@ -294,6 +311,7 @@ class MessageProjection:
         prepare_content: BoundPrepareContent | None = None,
         tool_names: frozenset[str] = frozenset(),
         dynamic_content_kinds: frozenset[str] | None = frozenset(),
+        blobs: ModelBlobStore | None = None,
     ):
         self._model = model
         self._source = source
@@ -305,6 +323,7 @@ class MessageProjection:
         self._prepare_content = prepare_content
         self._tool_names = tool_names
         self._dynamic_content_kinds = dynamic_content_kinds
+        self._blobs = blobs
         self._last_estimate: tuple[ModelRequest, int, tuple[int, int] | None] | None = None
         self._facts: dict[str, tuple[Message, Mapping[str, Any] | None]] = {}
         self._view: _RenderView | None = None
@@ -375,6 +394,7 @@ class MessageProjection:
             wire_tool_calls=wire,
             content_refs=content_refs,
             content_transformed=content_transformed,
+            blobs=self._blobs,
         )
         assert response.call_record_id is not None
         receipt = self._read_call(response.call_record_id)
@@ -508,13 +528,18 @@ class MessageProjection:
             if previous is None:
                 index = len(view.units)
                 facts = fold.recorded.get(message.message_id)
-                reminder = None if facts is None else facts.get("reminder")
-                if reminder is not None and facts is not None and "reminder_input_id" in facts:
+                if facts is None:
+                    reminder = None
+                elif "reminder_input_id" in facts:
                     identity = (cast(str, facts["reminder_input_id"]), cast(str, facts["reminder_sha256"]))
                     if identity in view.reminders:
                         reminder = None
                     else:
-                        view.reminders[identity] = message.message_id
+                        reminder = self._resolve_reminder(facts)
+                        if reminder is not None:
+                            view.reminders[identity] = message.message_id
+                else:
+                    reminder = self._resolve_reminder(facts)
             else:
                 index, reminder = previous.index, previous.reminder
             unit = self._compile_unit(message, fold, transform, position=index,
@@ -980,7 +1005,7 @@ class MessageProjection:
             }
             if set(value["tool_ids"]) != indices:
                 raise ValueError("模型工具 ID 不匹配实际 Output 调用位置")
-        state = value["continuation"]
+        state = self._resolve_continuation(value, replay)
         message_continuation = (
             None
             if state is None or binding_id is None
@@ -1004,6 +1029,30 @@ class MessageProjection:
             fold.cont_summary = (
                 self._check_summary(summaries[0]).binding_ids[0] if summaries else None
             )
+
+    def _read_blob(self, digest: str) -> Any:
+        if self._blobs is None:
+            raise ValueError("缺少 model blob 存储，无法读取外置字段")
+        return self._blobs.get(digest)
+
+    def _resolve_reminder(self, facts: Mapping[str, Any]) -> str | None:
+        if "reminder_blob" not in facts:
+            return cast(str | None, facts.get("reminder"))
+        resolved = self._read_blob(cast(str, facts["reminder_blob"]))
+        if not isinstance(resolved, str):
+            raise ValueError("model reminder_blob 内容不是文本")
+        if "reminder_sha256" in facts and hashlib.sha256(resolved.encode("utf-8")).hexdigest() != facts["reminder_sha256"]:
+            raise ValueError("model reminder_blob 与 reminder_sha256 不一致")
+        return resolved
+
+    def _resolve_continuation(
+        self, value: Mapping[str, Any], replay: Mapping[Any, Any] | None,
+    ) -> Mapping[str, Any] | None:
+        if "continuation_blob" not in value:
+            return cast(Mapping[str, Any] | None, value["continuation"])
+        resolved = self._read_blob(cast(str, value["continuation_blob"]))
+        _check_continuation_object(resolved, replay)
+        return cast(Mapping[str, Any], resolved)
 
 
 _EXTERNAL_PART_KINDS = frozenset({"artifact_ref", "reply_ref"})
@@ -1160,7 +1209,11 @@ def _same_json(value: Any, saved: Any) -> bool:
 class ProjectionOwner:
     """直接签发模型 owner 的投影，不建立第二份请求状态。"""
 
-    create = staticmethod(MessageProjection)
+    def __init__(self, *, blobs: ModelBlobStore | None = None) -> None:
+        self._blobs = blobs
+
+    def create(self, model: BoundChatModel, **kwargs: Any) -> MessageProjection:
+        return MessageProjection(model, **kwargs, blobs=self._blobs)
 
 
 class MessageChecksOwner:

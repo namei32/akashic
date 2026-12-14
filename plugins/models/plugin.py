@@ -19,6 +19,7 @@ from plugins.ledger.contract import MESSAGE_CATALOG, MESSAGE_WRITERS, ContentPar
 from plugins.models.contract import ChatModelSelection, ModelError, ModelUnavailableError
 from plugins.channels.contract import InputPartRejected
 
+from .blobs import ModelBlobStore
 from .composition import CompositionLog
 from .content import MODEL_CONTENT, ContentOwner
 from .views import CONTENT_VIEWS, ContentViews
@@ -59,6 +60,7 @@ async def apply(ctx: Context) -> None:
         backup_dir=ctx.runtime.workspace / "runtime" / "model-backups",
         writable=True,
         composition=CompositionLog(ctx.data_root / "composition.sqlite3"),
+        calls_path=ctx.data_root / "model-calls.sqlite3",
     )
     store.initialize()
     # 宿主租约在本 Root 退役时最后释放：effect 清理按注册逆序执行，
@@ -86,7 +88,7 @@ async def apply(ctx: Context) -> None:
     # 自己写入的内部材料不进聊天正文；宿主不维护按插件列举的隐藏名单。
     for kind in ("model.selection", "tool.selection"):
         _ = await ctx.provide(part_display_key(kind), hidden_part)
-    _ = await ctx.provide(MODEL_PROJECTION, ProjectionOwner())
+    _ = await ctx.provide(MODEL_PROJECTION, ProjectionOwner(blobs=ModelBlobStore(ctx.data_root / "blobs")))
     _ = await ctx.provide(MODEL_MESSAGE_CHECKS, MessageChecksOwner())
     _ = await ctx.provide(MODEL_CONTENT, ContentOwner())
     views = ContentViews(ctx)
