@@ -7,7 +7,7 @@ from collections.abc import Mapping, Sequence
 from plugins.compaction.contract import COMPACTION_SUMMARIES, StoredSummary, SummaryLookup
 from plugins.context.contract import ContextBuilder
 from plugins.ledger.contract import Bindings, ContentPart, MessageCatalog, Output
-from .io import run_io
+from .io import run_bulk_io
 from .schema import Source
 from .store import digest
 
@@ -21,7 +21,7 @@ async def collect(catalog: MessageCatalog, bindings: Bindings, context: ContextB
     result: list[Source] = []
     for session, candidates in by_session.items():
         reader = catalog.reader(session)
-        snapshot = await run_io(lambda: reader.snapshot(through_seq=heads[session]))
+        snapshot = await run_bulk_io(lambda: reader.snapshot(through_seq=heads[session]))
         records: dict[str, StoredSummary] = {}
         # A prepared-but-unused summary is not a learning event.
         for message in snapshot:
@@ -34,8 +34,8 @@ async def collect(catalog: MessageCatalog, bindings: Bindings, context: ContextB
                 if len(refs) != 1:
                     raise ValueError("Compaction material must identify exactly one checkpoint")
                 # Full lineage validation can read a long chain; keep it off the event loop.
-                metadata = await run_io(bindings.describe, refs[0], COMPACTION_SUMMARIES)
-                record = await run_io(summaries.resolve, metadata, session_id=session)
+                metadata = await run_bulk_io(bindings.describe, refs[0], COMPACTION_SUMMARIES)
+                record = await run_bulk_io(summaries.resolve, metadata, session_id=session)
                 records[record.reference] = record
         model_inputs: dict[str, set[str]] = {}
         async def covered(record: StoredSummary, visiting: frozenset[str] = frozenset()) -> set[str]:
@@ -43,7 +43,7 @@ async def collect(catalog: MessageCatalog, bindings: Bindings, context: ContextB
                 raise ValueError("Compaction parent cycle")
             if record.reference in model_inputs:
                 return model_inputs[record.reference]
-            parent = None if record.parent is None else await run_io(
+            parent = None if record.parent is None else await run_bulk_io(
                 summaries.resolve, {"record_ref": record.parent, "session_id": session}, session_id=session)
             previous = set() if parent is None else await covered(parent, visiting | {record.reference})
             value = previous | set(record.summary_message_ids)

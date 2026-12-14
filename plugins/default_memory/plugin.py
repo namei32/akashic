@@ -12,7 +12,7 @@ from agent.plugin_composition import Context, RUNTIME_STARTED, RUNTIME_STOPPING
 from plugins.commands.contract import COMMANDS, CommandDefinition, CommandInvocation, CommandResult
 from plugins.content.contract import CONTENT
 from plugins.context.contract import MATERIALS_V4
-from plugins.ledger.contract import MESSAGE_CATALOG, BINDINGS
+from plugins.ledger.contract import MESSAGE_CATALOG, BINDINGS, Control as LedgerControl, Output
 from plugins.compaction.contract import COMPACTION_SUMMARIES
 from plugins.context.contract import CONTEXT
 from plugins.models.contract import CHAT_MODELS, EMBEDDINGS
@@ -284,7 +284,7 @@ async def apply(ctx: Context) -> None:
 
     async def follow() -> None:
         async def notifications() -> None:
-            async for _heads in ctx.require(MESSAGE_CATALOG).follow():
+            async for _heads in ctx.require(MESSAGE_CATALOG).follow(wake_on=(Output, LedgerControl)):
                 runtime.changed.set()
 
         async with asyncio.TaskGroup() as tasks:
@@ -331,15 +331,18 @@ async def apply(ctx: Context) -> None:
 
     async def stop(_event: object = None) -> None:
         nonlocal lock_handle
-        if watcher is not None:
-            watcher.cancel()
-            try:
-                await watcher
-            except asyncio.CancelledError:
-                pass
-        if lock_handle is not None:
-            lock_handle.close()
-            lock_handle = None
+        try:
+            if watcher is not None:
+                watcher.cancel()
+                try:
+                    await watcher
+                except asyncio.CancelledError:
+                    pass
+            await run_io(store.close)
+        finally:
+            if lock_handle is not None:
+                lock_handle.close()
+                lock_handle = None
 
     await ctx.on(RUNTIME_STARTED, start)
     await ctx.on(RUNTIME_STOPPING, stop)

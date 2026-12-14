@@ -22,16 +22,27 @@ def terms(text: str) -> tuple[str, ...]:
 def normalized(vector: Sequence[float], dimension: int) -> tuple[float, ...]:
     if len(vector) != dimension or not all(type(v) in (int, float) and math.isfinite(v) for v in vector):
         raise ValueError("Invalid memory embedding shape")
-    norm = math.sqrt(sum(v * v for v in vector))
+    norm = math.sqrt(math.sumprod(vector, vector))
     if norm <= 0 or not math.isfinite(norm):
         raise ValueError("Memory embedding must have finite positive norm")
     return tuple(v / norm for v in vector)
 
 
+def validate_vector(vector: Sequence[float], dimension: int, *, trusted_floats: bool = False) -> None:
+    if len(vector) != dimension:
+        raise ValueError("Invalid memory embedding shape")
+    if not trusted_floats and not all(type(v) in (int, float) and math.isfinite(v) for v in vector):
+        raise ValueError("Invalid memory embedding shape")
+    norm_sq = math.sumprod(vector, vector)
+    if norm_sq <= 0 or not math.isfinite(norm_sq):
+        raise ValueError("Invalid memory embedding shape" if trusted_floats and not math.isfinite(norm_sq)
+                         else "Memory embedding must have finite positive norm")
+
+
 def cosine(left: Sequence[float], right: Sequence[float]) -> float:
     if len(left) != len(right):
         raise ValueError("Cannot compare different embedding spaces")
-    return sum(a * b for a, b in zip(left, right, strict=True))
+    return math.sumprod(left, right)
 
 
 def heat(memory: Memory, now: datetime) -> float:

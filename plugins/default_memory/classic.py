@@ -110,10 +110,13 @@ def retrieve(items: Sequence[Memory], query: str, vectors: Sequence[Sequence[flo
     query_terms = extract_terms(query)
     lexical: dict[str, float] = {}
     if query_terms:
+        lower_terms = tuple(term.lower() for term in query_terms)
+        n_terms = len(lower_terms)
         for item in active.values():
-            matched = sum(term.lower() in item.fact.summary.lower() for term in query_terms)
+            summary_lower = item.fact.summary.lower()
+            matched = sum(term in summary_lower for term in lower_terms)
             if matched:
-                lexical[item.id] = matched / len(query_terms)
+                lexical[item.id] = matched / n_terms
     ranked_dense = sorted(dense, key=lambda identity: (-dense[identity], identity))
     ranked_keyword = sorted(lexical, key=lambda identity: (-lexical[identity], -active[identity].reinforcement, identity))
     ranked_keyword = ranked_keyword[:max(30, limit * 2)]

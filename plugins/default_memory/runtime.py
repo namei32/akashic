@@ -11,7 +11,7 @@ from plugins.content.contract import Content
 from plugins.ledger.contract import Input, Message, MessageCatalog, is_user_input
 from plugins.models.contract import ChatModels, Embeddings, ModelError
 from plugins.turn_projection.contract import TurnProjection
-from .io import run_io
+from .io import run_bulk_io, run_io
 from .learning import collect, extract, check, text
 from .micro_batch import apply_batch_coverage, make_batch_source, plan_batches
 from .retrieval import normalized, retrieve
@@ -23,7 +23,7 @@ from .retrieval import cosine
 from .classic import RetrievalConfig
 from .query import Queries, Intent
 from .store import Store, digest
-from .scopes import MemoryScopes
+from .scopes import MemoryScopes, ScopeRoutes
 
 
 class Runtime:
@@ -47,6 +47,12 @@ class Runtime:
         self.max_chars = max_chars
         self.learning_lock = asyncio.Lock()
         self.recall_lock = asyncio.Lock()
+        self._scan_lock = asyncio.Lock()
+        self._seen_heads: dict[str, int] = {}
+        self._seen_meta: dict[str, tuple[str | None, bool, str]] = {}
+        self._session_turns: dict[str, tuple[Source, ...]] = {}
+        self._watermark_revision: int | None = None
+        self._watermark_metadata_epoch: str | None = None
         self.errors: dict[str, str] = {}
         self.last_total = 0
         self.auto_learn = auto_learn
@@ -73,9 +79,10 @@ class Runtime:
     def history_lookup_available(self) -> bool:
         return self.history_ready()
 
-    async def vectors(self, texts: Sequence[str]) -> tuple[tuple[float, ...], ...]:
+    async def vectors(self, texts: Sequence[str], *, bulk: bool = False) -> tuple[tuple[float, ...], ...]:
         descriptor = self.embeddings.describe()
-        await run_io(self.store.space, descriptor.identity, descriptor.dimensions, initialize=True)
+        runner = run_bulk_io if bulk else run_io
+        await runner(self.store.space, descriptor.identity, descriptor.dimensions, initialize=True)
         async with self.embeddings.bind(model_id=descriptor.model_id) as model:
             if model.descriptor.identity != descriptor.identity:
                 raise ValueError("Embedding provider changed while opening")
@@ -84,17 +91,86 @@ class Runtime:
             raise ValueError("Embedding result count mismatch")
         return tuple(normalized(v, descriptor.dimensions) for v in result.vectors)
 
-    async def sources_snapshot(self, *, flush_idle: bool = False) -> tuple[Source, ...]:
-        heads = self.catalog.snapshot_heads()
+    def _reset_watermark(self, revision: int | None = None, meta_epoch: str | None = None) -> None:
+        self._seen_heads.clear()
+        self._seen_meta.clear()
+        self._session_turns.clear()
+        self._watermark_revision = revision
+        self._watermark_metadata_epoch = meta_epoch
+
+    async def _collect_turns_incremental(self) -> tuple[tuple[Source, ...], Mapping[str, int]]:
+        rev_before, meta_epoch, heads, attrs = await run_bulk_io(lambda: (
+            self.catalog.prefix_revision(), self.catalog.metadata_epoch,
+            self.catalog.snapshot_heads(), self.catalog.snapshot_attributes(),
+        ))
+        routes = {}
+        current_meta: dict[str, tuple[str | None, bool, str]] = {}
         # Scope calls own a protected provider entry and stay on the host loop.
-        routes = {session: self.scopes.route(session) for session in heads}
-        class Routes:
+        for session in heads:
+            attr = attrs.get(session)
+            if attr is not None and isinstance(self.scopes, ScopeRoutes):
+                route = self.scopes.route_attributes(attr)
+            else:
+                route = self.scopes.route(session)
+                if attr is None:
+                    attr = await run_bulk_io(self.catalog.attributes, session)
+            routes[session] = route
+            current_meta[session] = (route.write, attr.learning == "eligible", attr.visibility)
+
+        can_cache = rev_before is not None
+        if not can_cache or rev_before != self._watermark_revision or meta_epoch != self._watermark_metadata_epoch:
+            self._reset_watermark(rev_before, meta_epoch)
+        for stale in set(self._seen_heads) - set(heads):
+            self._seen_heads.pop(stale, None)
+            self._seen_meta.pop(stale, None)
+            self._session_turns.pop(stale, None)
+
+        dirty_heads: dict[str, int] = {}
+        ineligible_dirty: list[str] = []
+        for session, head in heads.items():
+            meta = current_meta[session]
+            if can_cache and self._seen_heads.get(session) == head and self._seen_meta.get(session) == meta:
+                continue
+            if meta[0] is None or not meta[1]:
+                ineligible_dirty.append(session)
+            else:
+                dirty_heads[session] = head
+
+        class _Routes:
             def route(self, session_id: str):
                 return routes[session_id]
-        turns = await run_io(collect, self.catalog, self.projection, self.content,
-                             Routes(), self.sources, heads)
-        excluded = await run_io(self.store.forgotten_evidence)
-        applied = await run_io(self.store.applied_turn_users, excluded) if excluded else {}
+
+        collected, rev_after = (await run_bulk_io(lambda: (
+            collect(self.catalog, self.projection, self.content, _Routes(), self.sources, dirty_heads),
+            self.catalog.prefix_revision(),
+        ))) if dirty_heads else ((), rev_before)
+
+        if can_cache and rev_after == rev_before and self.catalog.metadata_epoch == meta_epoch:
+            grouped: dict[str, list[Source]] = {session: [] for session in dirty_heads}
+            for item in collected:
+                grouped[item.session_id].append(item)
+            for session in (*dirty_heads, *ineligible_dirty):
+                self._seen_heads[session] = heads[session]
+                self._seen_meta[session] = current_meta[session]
+                self._session_turns[session] = tuple(grouped.get(session, ()))
+            merged = [item for session in heads for item in self._session_turns.get(session, ())]
+        else:
+            self._reset_watermark()
+            eligible = {s for s, m in current_meta.items() if m[0] is not None and m[1]}
+            merged = list(collected) if dirty_heads.keys() == eligible else list(
+                await run_bulk_io(collect, self.catalog, self.projection, self.content, _Routes(), self.sources, heads)
+            )
+        merged.sort(key=lambda s: (s.timestamp, s.session_id, s.ending_id))
+        return tuple(merged), heads
+
+    async def sources_snapshot(self, *, flush_idle: bool = False) -> tuple[Source, ...]:
+        async with self._scan_lock:
+            return await self._sources_snapshot_locked(flush_idle=flush_idle)
+
+    async def _sources_snapshot_locked(self, *, flush_idle: bool = False) -> tuple[Source, ...]:
+        turns, heads = await self._collect_turns_incremental()
+        excluded = await run_bulk_io(self.store.forgotten_evidence)
+        applied = await run_bulk_io(self.store.applied_turn_users, excluded) if excluded else {}
         direct: list[Source] = []
         safe_turns: list[Source] = []
 
@@ -131,7 +207,7 @@ class Runtime:
             pending = tuple(ref for ref in remaining if ref not in already)
             if pending:
                 direct.append(fragment(turn, pending))
-        covered_users, applied_batches, staged_batches = await run_io(self.store.learning_coverage, excluded)
+        covered_users, applied_batches, staged_batches = await run_bulk_io(self.store.learning_coverage, excluded)
         if self.batch_learning and not self.checkpoint_learning:
             open_pairs = await self.catalog.open_input_sources_async()
             open_sessions = frozenset(session_id for session_id, _ in open_pairs)
@@ -161,29 +237,29 @@ class Runtime:
 
     async def learn(self, source: Source) -> tuple[str, ...]:
         descriptor = self.embeddings.describe()
-        await run_io(self.store.space, descriptor.identity, descriptor.dimensions, initialize=True)
-        draft = await run_io(self.store.draft, source)
+        await run_bulk_io(self.store.space, descriptor.identity, descriptor.dimensions, initialize=True)
+        draft = await run_bulk_io(self.store.draft, source)
         if draft is None:
-            items = await run_io(self.store.items, source.graph)
+            items = await run_bulk_io(self.store.items, source.graph)
             # Only scoped memories enter the extraction prompt.
             cues = "\n".join(row["text"] for row in json.loads(source.text) if row["role"] == "user")
             cue_vector: tuple[float, ...] | None = None
             if items:
                 if len(cues) <= self.max_chars:
-                    cue_vector = (await self.vectors([cues]))[0]
+                    cue_vector = (await self.vectors([cues], bulk=True))[0]
                 else:
                     chunks = [cues[i:i + self.max_chars] for i in range(0, len(cues), self.max_chars)]
-                    chunk_vectors = await self.vectors(chunks)
+                    chunk_vectors = await self.vectors(chunks, bulk=True)
                     dim = len(chunk_vectors[0])
                     mean = [sum(vec[j] for vec in chunk_vectors) / len(chunk_vectors) for j in range(dim)]
                     cue_vector = normalized(mean, dim) if any(v != 0.0 for v in mean) else chunk_vectors[0]
             candidate_limit = 20 if source.key.startswith("batch:") else 12
             candidates = tuple(hit.memory for hit in retrieve(items, cues, cue_vector, datetime.fromisoformat(source.timestamp), limit=candidate_limit))
-            epoch = await run_io(self.store.retry_epoch)
+            epoch = await run_bulk_io(self.store.retry_epoch)
             draft, model = await extract(source, candidates, self.models, model_id=self.model_id, retry_epoch=epoch)
-            draft = await run_io(self.store.stage, source, draft, model)
-        vectors = await self.vectors([fact.summary for fact in draft.facts]) if draft.facts else ()
-        return await run_io(self.store.apply, source, draft, vectors)
+            draft = await run_bulk_io(self.store.stage, source, draft, model)
+        vectors = await self.vectors([fact.summary for fact in draft.facts], bulk=True) if draft.facts else ()
+        return await run_bulk_io(self.store.apply, source, draft, vectors)
 
     async def set_paused(self, paused: bool, *, request_id: str | None = None,
                          expected_version: int | None = None) -> dict[str, object]:
@@ -208,7 +284,7 @@ class Runtime:
             self.changed.set()
 
     async def has_retry(self) -> bool:
-        return bool(await run_io(self.store.retry_sources))
+        return bool(await run_bulk_io(self.store.retry_sources))
 
     def scanned(self, sources: Sequence[Source]) -> None:
         self.last_total = len(sources)
@@ -219,7 +295,7 @@ class Runtime:
         # The durable control and admission are ordered independently of the
         # long model call. A pause can return while an admitted turn settles.
         async with self.control_lock:
-            control = await run_io(self.store.control)
+            control = await run_bulk_io(self.store.control)
             if control["paused"]:
                 return False
             if source is not None:
@@ -232,16 +308,16 @@ class Runtime:
             if not await self._admit():
                 return await self.status()
             if retry:
-                await run_io(self.store.retry_epoch, advance=True)
-            self.errors = await run_io(self.store.failures)
+                await run_bulk_io(self.store.retry_epoch, advance=True)
+            self.errors = await run_bulk_io(self.store.failures)
             sources = await self.sources_snapshot(flush_idle=flush_idle)
             self.scanned(sources)
-            pending_retry = set(await run_io(self.store.retry_sources))
+            pending_retry = set(await run_bulk_io(self.store.retry_sources))
             for key in pending_retry - set(self.last_source_keys or ()):
-                await run_io(self.store.note_failure, key, "重试轮次已不符合当前学习条件，未调用模型")
-                await run_io(self.store.settle_retry, key)
-            self.errors = await run_io(self.store.failures)
-            learned = await run_io(self.store.learned)
+                await run_bulk_io(self.store.note_failure, key, "重试轮次已不符合当前学习条件，未调用模型")
+                await run_bulk_io(self.store.settle_retry, key)
+            self.errors = await run_bulk_io(self.store.failures)
+            learned = await run_bulk_io(self.store.learned)
             attempted = 0
             did_split = False
 
@@ -255,7 +331,7 @@ class Runtime:
                     attempted += 1
                     await self.learn(source)
                     if source.key in pending_retry:
-                        await run_io(self.store.settle_retry, source.key)
+                        await run_bulk_io(self.store.settle_retry, source.key)
                     return True
                 except asyncio.CancelledError:
                     raise
@@ -271,12 +347,12 @@ class Runtime:
                             if not await attempt(sub, sub_members):
                                 return False
                         if source.key in pending_retry:
-                            await run_io(self.store.settle_retry, source.key)
+                            await run_bulk_io(self.store.settle_retry, source.key)
                         return True
                     self.errors[source.key] = str(error)
-                    await run_io(self.store.note_failure, source.key, str(error))
+                    await run_bulk_io(self.store.note_failure, source.key, str(error))
                     if source.key in pending_retry:
-                        await run_io(self.store.settle_retry, source.key)
+                        await run_bulk_io(self.store.settle_retry, source.key)
                     return not ModelError.matches(error)
                 finally:
                     self.current_source = None
@@ -291,11 +367,11 @@ class Runtime:
                     raise ValueError("Learned source prefix changed; operator verification required")
                 if previous is not None and previous[1] == "applied":
                     if source.key in pending_retry:
-                        await run_io(self.store.settle_retry, source.key)
+                        await run_bulk_io(self.store.settle_retry, source.key)
                     continue
                 if source.key in self.errors:
                     if source.key in pending_retry:
-                        await run_io(self.store.settle_retry, source.key)
+                        await run_bulk_io(self.store.settle_retry, source.key)
                     continue
                 if not await attempt(source, self._batch_members.get(source.key)):
                     break
