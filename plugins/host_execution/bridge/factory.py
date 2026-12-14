@@ -1,39 +1,68 @@
 from __future__ import annotations
 
 import os
-from typing import TYPE_CHECKING
+from enum import IntEnum
+from typing import TYPE_CHECKING, Any
 from pathlib import Path
 
 if TYPE_CHECKING:
-    import grpc
-
+    from plugins.host_execution.contract import ShellProcessManagerProtocol
     from .client import HostBridgeShellProcessManager, HostBridgeRequirementsChecker
-from plugins.host_execution.contract import (
-    ShellProcessManagerProtocol
-)
-from ..process_runtime import (
-    ShellProcessManager
-)
+
+
+class StatusCode(IntEnum):
+    """与 gRPC 标准状态码一致的轻量枚举，避免仅因状态码加载 libgrpc。"""
+
+    OK = 0
+    CANCELLED = 1
+    UNKNOWN = 2
+    INVALID_ARGUMENT = 3
+    DEADLINE_EXCEEDED = 4
+    NOT_FOUND = 5
+    ALREADY_EXISTS = 6
+    PERMISSION_DENIED = 7
+    RESOURCE_EXHAUSTED = 8
+    FAILED_PRECONDITION = 9
+    ABORTED = 10
+    OUT_OF_RANGE = 11
+    UNIMPLEMENTED = 12
+    INTERNAL = 13
+    UNAVAILABLE = 14
+    DATA_LOSS = 15
+    UNAUTHENTICATED = 16
+
+
+_TRANSIENT_CODES = frozenset({StatusCode.UNAVAILABLE, StatusCode.DEADLINE_EXCEEDED})
+
+
+def coerce_status_code(code: StatusCode | int | Any) -> StatusCode:
+    if isinstance(code, StatusCode):
+        return code
+    if isinstance(code, int) and not isinstance(code, bool):
+        return StatusCode(code)
+    value = getattr(code, "value", None)
+    if isinstance(value, tuple) and value:
+        return StatusCode(int(value[0]))
+    return StatusCode(int(code))
+
 
 class HostBridgeRpcError(RuntimeError):
     """保留传输状态；只有明确的暂时失联允许恢复探测和心跳。"""
 
-    def __init__(self, method: str, code: grpc.StatusCode, detail: str | None) -> None:
+    def __init__(self, method: str, code: StatusCode | int, detail: str | None) -> None:
+        resolved = coerce_status_code(code)
         self.method = method
-        self.code = code
+        self.code = resolved
         uncertainty = (
             "；操作可能已生效，不得自动重发"
             if method in {"Exec", "WriteStdin", "FileTool", "RawProcess"}
             else ""
         )
-        super().__init__(f"Host Bridge {method} 失败: {code.name}: {detail}{uncertainty}")
+        super().__init__(f"Host Bridge {method} 失败: {resolved.name}: {detail}{uncertainty}")
 
     @property
     def transient(self) -> bool:
-        # 错误只在 host-bridge 传输中产生；本地执行模式不加载 gRPC。
-        import grpc
-
-        return self.code in {grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.DEADLINE_EXCEEDED}
+        return self.code in _TRANSIENT_CODES
 
 
 
@@ -50,6 +79,8 @@ def build_shell_process_manager() -> ShellProcessManagerProtocol:
 
     mode = os.environ.get(_MODE_ENV, "local")
     if mode == "local":
+        from ..process_runtime import ShellProcessManager
+
         return ShellProcessManager()
     if mode != "host-bridge":
         raise RuntimeError(f"{_MODE_ENV} 只能是 local 或 host-bridge")

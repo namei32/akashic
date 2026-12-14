@@ -11,7 +11,6 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-import grpc
 from google.protobuf.message import Message
 
 from . import host_bridge_pb2 as pb
@@ -36,7 +35,7 @@ from plugins.host_execution.contract import (
 from plugins.host_execution.contract import (
     ExecutionCleanupReport, ExecutionResult, ExecutionState
 )
-from .factory import HostBridgeRpcError
+from .factory import HostBridgeRpcError, StatusCode
 from core.common.diagnostic_log import current_diagnostic_context
 
 _HEARTBEAT_INTERVAL_S = 2.0
@@ -474,8 +473,8 @@ class HostBridgeShellProcessManager:
         except transport.RpcError as exc:
             error = HostBridgeRpcError(method, exc.code, exc.detail)
             if self._opened and error.code in {
-                grpc.StatusCode.NOT_FOUND, grpc.StatusCode.PERMISSION_DENIED,
-                grpc.StatusCode.UNAUTHENTICATED, grpc.StatusCode.FAILED_PRECONDITION,
+                StatusCode.NOT_FOUND, StatusCode.PERMISSION_DENIED,
+                StatusCode.UNAUTHENTICATED, StatusCode.FAILED_PRECONDITION,
             }:
                 self._lease_error = error
             raise error from exc
