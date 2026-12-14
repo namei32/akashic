@@ -19,8 +19,8 @@ desc = "运行指标、事件循环停顿现场、插件操作与限时内存剖
 async def apply(ctx: Context) -> None:
     """先登记资源关闭责任，再发布只读接口与独立剖析控制。"""
     records = Records(ctx.runtime.plugin_id)
-    monitor = Monitor(records)
     profiles = Profiles(sample_cpu=sample_cpu)
+    monitor = Monitor(records, detailed_when=profiles.is_active)
     await ctx.effect(monitor.start, label="diagnostics.records")
     await ctx.effect(lambda: profiles.close, label="diagnostics.profiles")
     await ctx.provide(DIAGNOSTICS, records)

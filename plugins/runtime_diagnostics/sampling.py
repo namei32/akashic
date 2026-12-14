@@ -50,13 +50,23 @@ def allocator_sample() -> dict[str, object]:
             "malloc_scan_ms": round((time.perf_counter() - started) * 1000, 3)}
 
 
-def memory_sample(*, detailed: bool) -> dict[str, object]:
+def pss_sample() -> dict[str, object]:
+    """读取 /proc/self/smaps_rollup 的 PSS；扫描 VMA 持 mmap_lock，仅按需/剖析时调用。"""
+    if sys.platform != "linux":
+        return {"pss_status": "unsupported"}
+    try:
+        return {"pss_bytes": _fields(Path("/proc/self/smaps_rollup"), kib=True)["Pss"], "pss_status": "ok"}
+    except (OSError, KeyError) as error:
+        return {"pss_status": "unavailable", "pss_note": type(error).__name__}
+
+
+def memory_sample(*, detailed: bool = False) -> dict[str, object]:
     """采集当前 Python 进程；cgroup v2 数据始终与进程字段分开。"""
     if sys.platform != "linux":
         return {"process_status": "unsupported", "process_note": "当前平台没有 Linux /proc 指标",
                 "cgroup_status": "unsupported"}
     result: dict[str, object] = {}
-    # 1. 常规驻留指标便宜；PSS 只在低频样本中读取。
+    # 1. 常规驻留指标便宜；PSS 走 smaps_rollup 会持内核 mmap_lock，仅在显式剖析/按需时读取。
     try:
         status = _fields(Path("/proc/self/status"), kib=True)
         result.update(process_status="ok", rss_bytes=status["VmRSS"],
@@ -65,11 +75,7 @@ def memory_sample(*, detailed: bool) -> dict[str, object]:
     except (OSError, KeyError) as error:
         result.update(process_status="unavailable", process_note=type(error).__name__)
     if detailed:
-        try:
-            result["pss_bytes"] = _fields(Path("/proc/self/smaps_rollup"), kib=True)["Pss"]
-            result["pss_status"] = "ok"
-        except (OSError, KeyError) as error:
-            result.update(pss_status="unavailable", pss_note=type(error).__name__)
+        result.update(pss_sample())
     # 2. 容器内通常挂载自身 cgroup 根；宿主运行时沿实际 membership 定位。
     try:
         membership = next((line[3:] for line in Path("/proc/self/cgroup").read_text().splitlines()

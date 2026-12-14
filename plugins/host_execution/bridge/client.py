@@ -7,7 +7,9 @@ from plugins.host_execution.contract import (
 import asyncio
 import contextlib
 import logging
+import time
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -38,8 +40,36 @@ from plugins.host_execution.contract import (
 from .factory import HostBridgeRpcError, StatusCode
 from core.common.diagnostic_log import current_diagnostic_context
 
-_HEARTBEAT_INTERVAL_S = 2.0
+_DEFAULT_LEASE_TIMEOUT_S = 305.0
+_HEARTBEAT_INTERVAL_S = 30.0
+_HEARTBEAT_RETRY_BASE_S = 2.0
+_HEARTBEAT_RETRY_MAX_S = 10.0
+_ERROR_WAKEUPS: dict[tuple[Path, str], set[asyncio.Event]] = {}
 logger = logging.getLogger(__name__)
+
+
+def register_rpc_error_wakeup(
+    socket_path: Path, boot_id: str, event: asyncio.Event
+) -> Callable[[], None]:
+    """登记同 socket/boot 下的活跃 RPC 错误唤醒事件，供健康探测即时复查。"""
+    key = (socket_path, boot_id)
+    _ERROR_WAKEUPS.setdefault(key, set()).add(event)
+
+    def remove() -> None:
+        bucket = _ERROR_WAKEUPS.get(key)
+        if bucket is not None:
+            bucket.discard(event)
+            if not bucket:
+                _ERROR_WAKEUPS.pop(key, None)
+
+    return remove
+
+
+def _notify_rpc_error(socket_path: Path, boot_id: str) -> None:
+    bucket = _ERROR_WAKEUPS.get((socket_path, boot_id))
+    if bucket:
+        for event in tuple(bucket):
+            event.set()
 
 
 class HostBridgeRequirementsChecker:
@@ -185,8 +215,21 @@ class HostBridgeShellProcessManager:
         token: str,
         expected_release_commit: str,
         expected_toolchain_digest: str,
+        *,
+        lease_timeout: float | None = None,
+        heartbeat_interval: float | None = None,
     ) -> None:
         _check_client_identity(socket_path, boot_id, token)
+        if heartbeat_interval is not None:
+            if heartbeat_interval <= 0:
+                raise ValueError("Host Bridge heartbeat_interval 必须大于零")
+            self._heartbeat_interval_override: float | None = float(heartbeat_interval)
+        elif lease_timeout is not None:
+            if lease_timeout <= 0:
+                raise ValueError("Host Bridge lease_timeout 必须大于零")
+            self._heartbeat_interval_override = min(30.0, max(0.2, lease_timeout / 10.0))
+        else:
+            self._heartbeat_interval_override = None
         self._socket_path = socket_path
         self._boot_id = boot_id
         self._token = token
@@ -195,6 +238,8 @@ class HostBridgeShellProcessManager:
         self._expected_toolchain_digest = expected_toolchain_digest
         self._channel = transport.Channel(socket_path, token)
         self._heartbeat_task: asyncio.Task[None] | None = None
+        self._heartbeat_wake = asyncio.Event()
+        self._last_lease_activity = 0.0
         self._lease_error: Exception | None = None
         self._opened = False
         self._open_lock = asyncio.Lock()
@@ -469,7 +514,7 @@ class HostBridgeShellProcessManager:
         if lease:
             await self._open_manager()
         try:
-            return await self._channel.call(method, request, timeout=timeout)
+            reply = await self._channel.call(method, request, timeout=timeout)
         except transport.RpcError as exc:
             error = HostBridgeRpcError(method, exc.code, exc.detail)
             if self._opened and error.code in {
@@ -477,7 +522,14 @@ class HostBridgeShellProcessManager:
                 StatusCode.UNAUTHENTICATED, StatusCode.FAILED_PRECONDITION,
             }:
                 self._lease_error = error
+            if method != "Probe":
+                _notify_rpc_error(self._socket_path, self._boot_id)
+            if self._opened and method != "Heartbeat" and error.transient:
+                self._heartbeat_wake.set()
             raise error from exc
+        if lease or method in {"OpenManager", "Heartbeat"}:
+            self._last_lease_activity = time.monotonic()
+        return reply
 
     async def _open_manager(self) -> None:
         """业务调用前只登记一次；失联续期不能重新创建已丢失的 manager。"""
@@ -502,12 +554,27 @@ class HostBridgeShellProcessManager:
                 self._heartbeat_loop(), name=f"host-bridge-heartbeat:{self._manager_id}"
             )
 
+    def _steady_heartbeat_interval(self) -> float:
+        return _HEARTBEAT_INTERVAL_S if self._heartbeat_interval_override is None else self._heartbeat_interval_override
+
     async def _heartbeat_loop(self) -> None:
         """暂时传输失败继续续期；租约丢失和身份错误终结旧 manager。"""
         failures = 0
         try:
             while True:
-                await asyncio.sleep(min(_HEARTBEAT_INTERVAL_S * (2 ** min(failures, 3)), 10))
+                interval = self._steady_heartbeat_interval()
+                if failures == 0:
+                    delay = max(0.05, (self._last_lease_activity + interval) - time.monotonic())
+                else:
+                    retry_base = min(interval, _HEARTBEAT_RETRY_BASE_S)
+                    retry_max = min(interval, _HEARTBEAT_RETRY_MAX_S)
+                    delay = min(retry_base * (2 ** min(failures - 1, 3)), retry_max)
+                self._heartbeat_wake.clear()
+                try:
+                    await asyncio.wait_for(self._heartbeat_wake.wait(), timeout=delay)
+                except TimeoutError:
+                    if failures == 0 and (self._last_lease_activity + interval) - time.monotonic() > 0.05:
+                        continue
                 try:
                     reply: pb.HeartbeatReply = await self._call(
                         pb.ContextRequest(context=self._request_context()),

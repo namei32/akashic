@@ -20,7 +20,7 @@ from .records import Records
 # 又远早于 Web 守卫 10 秒超时，阻塞代码仍在执行时就能抓到现场。
 STALL_SECONDS = 2.0
 BEAT_SECONDS = 0.5
-CHECK_SECONDS = 0.25
+CHECK_SECONDS = 0.5
 # 迟到超过半个阈值的心跳单独留底，后续健康心跳覆盖 _pulse 时仍能找回停顿真正的恢复时长。
 LATE_SECONDS = STALL_SECONDS / 2
 # 首次抓取后按约 3 倍间隔补抓两次，覆盖 #1455 的 10～31 秒停顿，区分单个长调用与接连阻塞。
@@ -88,7 +88,7 @@ class _Capture:
 class _Stall:
     due: float
     started_at: float
-    cpu: _Cpu
+    cpu: _Cpu | None
     captures: list[_Capture] = field(default_factory=lambda: [])
 
 
@@ -195,7 +195,7 @@ class StallWatch:
         self._watch_ident = 0
         self._pulse = (time.monotonic(), 0.0)
         self._late: deque[tuple[float, float]] = deque(maxlen=8)
-        self._cpu = _Cpu(time.monotonic(), {})
+        self._cpu: _Cpu | None = None
         self._open: _Stall | None = None
         self._reported_due = 0.0
         self._rss = (time.monotonic(), _rss_mb())
@@ -235,13 +235,27 @@ class StallWatch:
             except asyncio.CancelledError:
                 continue
 
+    def _next_wait(self, now: float) -> float:
+        if self._open is not None:
+            return CHECK_SECONDS
+        beat, _ = self._pulse
+        due = beat + BEAT_SECONDS
+        trigger_at = (due + LATE_SECONDS) if self._cpu is None else (due + STALL_SECONDS)
+        deadline = trigger_at + 0.01
+        rss_at, rss_mb = self._rss
+        if rss_mb is not None:
+            deadline = min(deadline, rss_at + GROWTH_SECONDS + 0.005)
+        return max(0.05, min(GROWTH_SECONDS + 0.005, deadline - now))
+
     def _watch(self) -> None:
         self._watch_ident = threading.get_ident()
-        self._cpu = self._read_cpu(time.monotonic())
         tick = time.monotonic()
-        while not self._stop.wait(CHECK_SECONDS):
+        while True:
+            wait_s = self._next_wait(tick)
+            if self._stop.wait(wait_s):
+                return
             now = time.monotonic()
-            delay, tick = max(0.0, now - tick - CHECK_SECONDS), now
+            delay, tick = max(0.0, now - tick - wait_s), now
             try:
                 self._check(now, delay)
             except Exception:
@@ -249,7 +263,7 @@ class StallWatch:
                 self._logger.exception("停顿看门狗异常退出")
                 return
 
-    # 每次检查只读两个时间戳；仅在停顿时抓栈，健康时低频刷新 CPU 基线。
+    # 每次检查只读两个时间戳；健康时不扫 /proc/self/task/*/stat，仅在迟到逼近停顿或抓栈时读取。
     def _check(self, now: float, delay: float) -> None:
         beat, lag = self._pulse
         due = beat + BEAT_SECONDS
@@ -278,9 +292,12 @@ class StallWatch:
             self._capture(stall, now, delay)
             self._close(stall, beat, lag)
             return
+        if now - due >= LATE_SECONDS:
+            if self._cpu is None:
+                self._cpu = self._read_cpu(now)
+        elif self._cpu is not None:
+            self._cpu = None
         self._check_growth(now, delay)
-        if now - self._cpu.at >= CPU_BASELINE_SECONDS:
-            self._cpu = self._read_cpu(now)
 
     # 健康时每秒读一次 RSS；突增时抓栈，循环线程与占用 CPU 的线程就是分配现场。
     def _check_growth(self, now: float, delay: float) -> None:
@@ -294,7 +311,6 @@ class StallWatch:
             return
         sample = _Stall(due=at, started_at=time.time() - (now - at), cpu=self._cpu)
         self._capture(sample, now, delay)
-        self._cpu = sample.cpu
         capture = sample.captures[0]
         self._records.append("growth", {"started_at": sample.started_at, "rss_mb": current,
                                         "delta_mb": current - previous, "threshold_mb": GROWTH_MB,
@@ -314,6 +330,7 @@ class StallWatch:
         raw = {ident: _raw_frames(frame) for ident, frame in frames.items() if ident != self._watch_ident}
         del frames
         threads = _python_threads()
+        base = stall.cpu
         cpu = self._read_cpu(now)
         locators: dict[str, str] = {}
         rows: list[_ThreadStack] = []
@@ -321,17 +338,17 @@ class StallWatch:
             thread = threads.get(ident)
             native = thread.native_id if thread is not None else None
             used = None
-            if native is not None and native in cpu.seconds:
+            if base is not None and native is not None and native in cpu.seconds:
                 # 基线之后才启动的线程，全部 CPU 时间都落在本窗口内。
-                used = round((cpu.seconds[native] - stall.cpu.seconds.get(native, 0.0)) * 1000, 1)
+                used = round((cpu.seconds[native] - base.seconds.get(native, 0.0)) * 1000, 1)
             rows.append(_ThreadStack(thread.name if thread is not None else "unregistered", native,
                                      ident == self._loop_ident, used, _frames(stack, locators), omitted))
         rows.sort(key=lambda row: (not row.loop, -(row.cpu_ms or 0.0)))
-        window = round((now - stall.cpu.at) * 1000, 1)
+        window = 0.0 if base is None else round((now - base.at) * 1000, 1)
         elapsed = round((now - stall.due) * 1000, 1)
         hottest = max(rows, key=lambda row: row.cpu_ms or 0.0, default=None)
         # 至少占满停顿期一半的 CPU 才标记，避免把空闲时的微小差值当作肇事线程。
-        if hottest is not None and (hottest.cpu_ms or 0.0) >= min(window, elapsed + BEAT_SECONDS * 1000) / 2:
+        if base is not None and hottest is not None and (hottest.cpu_ms or 0.0) >= min(window, elapsed + BEAT_SECONDS * 1000) / 2:
             hottest.hot = True
         stall.cpu = cpu
         stall.captures.append(_Capture(elapsed, round(delay * 1000, 1), window, rows))
@@ -340,7 +357,7 @@ class StallWatch:
     def _close(self, stall: _Stall, beat: float, lag: float) -> None:
         self._open = None
         self._reported_due = beat - lag
-        self._cpu = self._read_cpu(time.monotonic())
+        self._cpu = None
         self._records.append("stall", {"started_at": stall.started_at, "duration_ms": round(lag * 1000, 1),
                                        "threshold_ms": STALL_SECONDS * 1000,
                                        "captures": [capture.value() for capture in stall.captures]})

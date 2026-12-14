@@ -6,12 +6,15 @@ import logging
 from dataclasses import asdict, dataclass
 from collections.abc import Mapping
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Literal, Protocol
+from .bridge.client import register_rpc_error_wakeup
 from .bridge.factory import HostBridgeRpcError
 from core.common.diagnostic_log import log_event
 from agent.plugin_composition.context import HealthHandle
 
-_MONITOR_INTERVAL_S = 2.0
+_MONITOR_INTERVAL_S = 15.0
+_MONITOR_RETRY_INTERVAL_S = 2.0
 logger = logging.getLogger(__name__)
 
 class BridgeProbe(Protocol):
@@ -39,9 +42,17 @@ async def _monitor(
     *,
     status: HostBridgeStatus,
     health: HealthHandle | None = None,
+    interval_s: float | None = None,
 ) -> None:
+    wake = asyncio.Event()
+    unregister = None
+    socket_path = getattr(manager, "_socket_path", None)
+    boot_id = getattr(manager, "_boot_id", None)
+    if isinstance(socket_path, Path) and isinstance(boot_id, str):
+        unregister = register_rpc_error_wakeup(socket_path, boot_id, wake)
     try:
         while True:
+            wake.clear()
             try:
                 identity = await manager.probe()
             except HostBridgeRpcError as exc:
@@ -66,8 +77,21 @@ async def _monitor(
                 if health is not None:
                     health.recover()
                 _observe_egress(status, identity)
-            await asyncio.sleep(min(_MONITOR_INTERVAL_S * (2 ** min(status.failures, 3)), 10))
+            steady = _MONITOR_INTERVAL_S if interval_s is None else interval_s
+            if status.failures:
+                retry_base = min(steady, _MONITOR_RETRY_INTERVAL_S)
+                delay = min(retry_base * (2 ** min(status.failures - 1, 3)), min(steady, 10.0))
+            elif status.egress == "unavailable":
+                delay = min(steady, _MONITOR_RETRY_INTERVAL_S)
+            else:
+                delay = steady
+            try:
+                await asyncio.wait_for(wake.wait(), timeout=delay)
+            except TimeoutError:
+                pass
     finally:
+        if unregister is not None:
+            unregister()
         await manager.close_transport()
 
 
