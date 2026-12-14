@@ -57,7 +57,7 @@ from plugins.ledger.contract import (
     freeze_metadata,
 )
 from plugins.ledger.contract import (
-    decode_body, encode_body, json_value, mark_process_call_output, resolve_process_call_output,
+    decode_trusted_body, encode_body, json_value, mark_process_call_output, resolve_process_call_output,
 )
 
 _T = TypeVar("_T")
@@ -74,6 +74,8 @@ _ATTACHMENT_MEMO_SIZE = 4096
 _DECODED_ATTRIBUTES_LIMIT = 4096
 # 已确认绑定的进程内核对：每个 payload 约 0.2–1KB，256 条覆盖每轮工具菜单与近期摘要。
 _SAVED_BINDINGS_LIMIT = 256
+# 暂存绑定：工具菜单/摘要预绑定先留内存，被消息或 owner 记录引用时再同事务落盘。
+_PENDING_BINDINGS_LIMIT = 2048
 # 共享读面的短暂保留：同一轮先后到达的全史读者（改动记录、回复选择）共用一次解码；
 # 只留最近一个会话，到期即释放，峰值不变，常驻只在活跃的几秒内增加。
 _VIEW_GRACE_SECONDS = 10.0
@@ -86,6 +88,13 @@ _VIEW_REBASE_MESSAGES = 512
 MESSAGE_BODY_KIND_INDEX_SCHEMA = """CREATE INDEX IF NOT EXISTS message_source_kind_seq
     ON messages (session_key, source, json_extract(body, '$.kind'), seq,
                  json_extract(body, '$.finish'));"""
+SESSION_DIRECTORY_INDEX_SCHEMA = """CREATE INDEX IF NOT EXISTS idx_sessions_directory
+    ON sessions (
+        deleted_at,
+        json_extract(attributes, '$.visibility'),
+        julianday(updated_at) DESC,
+        key ASC
+    );"""
 
 
 def encode_attributes(attributes: SessionAttributes) -> str:
@@ -164,6 +173,77 @@ _MESSAGE_PREFIX_SCHEMA = {
         END;""",
 }
 
+_SOURCE_STATE_INPUT = "json_extract(body, '$.kind') = 'input'"
+_SOURCE_STATE_TERMINAL_OUTPUT = (
+    "json_extract(body, '$.kind') = 'output' "
+    "AND json_extract(body, '$.finish') IN ('complete', 'quiet')"
+)
+
+
+def _recompute_source_state_sql(ref: str) -> str:
+    return f"""DELETE FROM session_source_state
+        WHERE session_key = {ref}.session_key AND source = {ref}.source;
+        INSERT INTO session_source_state (
+            session_key, source, last_input_seq, last_terminal_output_seq
+        )
+        SELECT
+            {ref}.session_key,
+            {ref}.source,
+            COALESCE(MAX(CASE WHEN {_SOURCE_STATE_INPUT} THEN seq END), -1),
+            COALESCE(MAX(CASE WHEN {_SOURCE_STATE_TERMINAL_OUTPUT} THEN seq END), -1)
+        FROM messages
+        WHERE session_key = {ref}.session_key AND source = {ref}.source
+        HAVING MAX(CASE WHEN {_SOURCE_STATE_INPUT} THEN seq END) IS NOT NULL
+            OR MAX(CASE WHEN {_SOURCE_STATE_TERMINAL_OUTPUT} THEN seq END) IS NOT NULL;"""
+
+
+_MESSAGE_SOURCE_STATE_SCHEMA = {
+    "session_source_state": """CREATE TABLE IF NOT EXISTS session_source_state (
+        session_key TEXT NOT NULL,
+        source TEXT NOT NULL,
+        last_input_seq INTEGER NOT NULL DEFAULT -1,
+        last_terminal_output_seq INTEGER NOT NULL DEFAULT -1,
+        PRIMARY KEY (session_key, source)
+    );""",
+    "idx_session_source_open": """CREATE INDEX IF NOT EXISTS idx_session_source_open
+        ON session_source_state (session_key, source, last_input_seq, last_terminal_output_seq)
+        WHERE last_input_seq > last_terminal_output_seq;""",
+    "session_source_state_insert": """CREATE TRIGGER IF NOT EXISTS session_source_state_insert
+        AFTER INSERT ON messages
+        WHEN json_extract(NEW.body, '$.kind') = 'input'
+            OR (json_extract(NEW.body, '$.kind') = 'output'
+                AND json_extract(NEW.body, '$.finish') IN ('complete', 'quiet'))
+        BEGIN
+            INSERT INTO session_source_state (
+                session_key, source, last_input_seq, last_terminal_output_seq
+            ) VALUES (
+                NEW.session_key,
+                NEW.source,
+                CASE WHEN json_extract(NEW.body, '$.kind') = 'input' THEN NEW.seq ELSE -1 END,
+                CASE WHEN json_extract(NEW.body, '$.kind') = 'output'
+                     AND json_extract(NEW.body, '$.finish') IN ('complete', 'quiet')
+                     THEN NEW.seq ELSE -1 END
+            )
+            ON CONFLICT(session_key, source) DO UPDATE SET
+                last_input_seq = MAX(last_input_seq, excluded.last_input_seq),
+                last_terminal_output_seq = MAX(last_terminal_output_seq, excluded.last_terminal_output_seq);
+        END;""",
+    "session_source_state_update": f"""CREATE TRIGGER IF NOT EXISTS session_source_state_update
+        AFTER UPDATE OF session_key, source, seq, body ON messages
+        BEGIN
+            {_recompute_source_state_sql("OLD")}
+            {_recompute_source_state_sql("NEW")}
+        END;""",
+    "session_source_state_delete": f"""CREATE TRIGGER IF NOT EXISTS session_source_state_delete
+        AFTER DELETE ON messages
+        WHEN json_extract(OLD.body, '$.kind') = 'input'
+            OR (json_extract(OLD.body, '$.kind') = 'output'
+                AND json_extract(OLD.body, '$.finish') IN ('complete', 'quiet'))
+        BEGIN
+            {_recompute_source_state_sql("OLD")}
+        END;""",
+}
+
 
 _SCHEMA = {
     "attachments": ARTIFACT_SCHEMA["attachments"],
@@ -216,7 +296,9 @@ _SCHEMA = {
                         json_extract(body, '$.call_ref.message_id'),
                         json_extract(body, '$.call_ref.part_index')
                     ) WHERE json_extract(body, '$.kind')='tool_result';""",
+    "idx_sessions_directory": SESSION_DIRECTORY_INDEX_SCHEMA,
     **_MESSAGE_PREFIX_SCHEMA,
+    **_MESSAGE_SOURCE_STATE_SCHEMA,
 }
 
 _OLD_MESSAGE_SCHEMA = _SCHEMA["messages"].replace(
@@ -436,6 +518,8 @@ class MessageLog:
         self._decode_lock = threading.RLock()
         self._view_lock = threading.Lock()
         self._saved_bindings: OrderedDict[str, str] = OrderedDict()
+        self._pending_bindings: OrderedDict[str, str] = OrderedDict()
+        self._flushed_bindings: list[tuple[str, str]] = []
         self._saved_bindings_lock = threading.Lock()
         self._fill_lock = threading.Lock()
         self._message_views: WeakValueDictionary[str, _MessagePrefix] = WeakValueDictionary()
@@ -491,10 +575,15 @@ class MessageLog:
             with self._connection:
                 for name, statement in _SCHEMA.items():
                     # 新库由 owner 初始化；已有库的新持久能力只能由 yoyo 接纳。
-                    if not fresh and (name in _MESSAGE_PREFIX_SCHEMA or name in {
-                        "owner_records", "message_source_seq", "message_source_kind_seq",
-                        "attachments", "message_attachments", "idx_message_attachments_artifact",
-                    }):
+                    if not fresh and (
+                        name in _MESSAGE_PREFIX_SCHEMA
+                        or name in _MESSAGE_SOURCE_STATE_SCHEMA
+                        or name in {
+                            "owner_records", "message_source_seq", "message_source_kind_seq",
+                            "idx_sessions_directory",
+                            "attachments", "message_attachments", "idx_message_attachments_artifact",
+                        }
+                    ):
                         continue
                     _ = self._connection.execute(statement)
                 if fresh:
@@ -511,6 +600,15 @@ class MessageLog:
                 "SELECT revision FROM message_prefix_revision WHERE singleton=1"
             ).fetchone() is None:
                 raise RuntimeError("消息前缀标记缺少初始行")
+            source_state_schema = {
+                row[0] for row in self._connection.execute(
+                    "SELECT name FROM sqlite_master WHERE name IN (?,?,?,?,?)",
+                    tuple(_MESSAGE_SOURCE_STATE_SCHEMA),
+                )
+            }
+            if source_state_schema and source_state_schema != _MESSAGE_SOURCE_STATE_SCHEMA.keys():
+                raise RuntimeError("消息来源状态迁移不完整")
+            self._has_source_state = bool(source_state_schema)
             self._has_metadata = "metadata" in {
                 row["name"] for row in self._connection.execute("PRAGMA table_info(messages)")
             }
@@ -744,11 +842,13 @@ class MessageLog:
                 self._notify_pending = set()
                 self._pending_heads = {}
                 self._pending_messages = []
+                self._flushed_bindings = []
                 result = callback()
                 if inspect.isawaitable(result):
                     if inspect.iscoroutine(result):
                         result.close()
                     raise TypeError("存储事务回调必须同步，不能跨 await")
+            self._commit_flushed_bindings()
             self._merge_heads()
             # 提交成立后、通知之前递增：先读纪元再查询的读者，纪元相同就一定看到了这次提交。
             if self._notify_pending is None:
@@ -911,7 +1011,23 @@ class MessageLog:
             update_activity,
         )
 
-    def save_binding(self, binding_id: str, descriptor: Mapping[str, object]) -> None:
+    def _decode_attributes(self, raw: str) -> SessionAttributes:
+        with self._decode_lock:
+            cached = self._decoded_attributes.get(raw)
+            if cached is not None:
+                self._decoded_attributes.move_to_end(raw)
+                return cached
+        cached = decode_attributes(raw)
+        with self._decode_lock:
+            self._decoded_attributes[raw] = cached
+            self._decoded_attributes.move_to_end(raw)
+            while len(self._decoded_attributes) > _DECODED_ATTRIBUTES_LIMIT:
+                _ = self._decoded_attributes.popitem(last=False)
+        return cached
+
+    def save_binding(
+        self, binding_id: str, descriptor: Mapping[str, object], *, defer: bool = False,
+    ) -> None:
         """保存不可变资源绑定；重复身份必须仍描述同一实际实现。"""
         if not isinstance(binding_id, str) or not binding_id:
             raise ValueError("资源身份不能为空")
@@ -926,6 +1042,20 @@ class MessageLog:
             saved = self._saved_bindings.get(binding_id)
             if saved is not None:
                 self._saved_bindings.move_to_end(binding_id)
+            else:
+                pending = self._pending_bindings.get(binding_id)
+                if pending is not None:
+                    if pending != payload:
+                        raise MessageConflict("资源身份已用于另一份 descriptor")
+                    if defer:
+                        self._pending_bindings.move_to_end(binding_id)
+                        return
+                elif defer:
+                    self._pending_bindings[binding_id] = payload
+                    self._pending_bindings.move_to_end(binding_id)
+                    while len(self._pending_bindings) > _PENDING_BINDINGS_LIMIT:
+                        _ = self._pending_bindings.popitem(last=False)
+                    return
         if saved is not None:
             if saved != payload:
                 raise MessageConflict("资源身份已用于另一份 descriptor")
@@ -945,8 +1075,57 @@ class MessageLog:
                 )
         # 摘要等身份会持续出现，按最近使用淘汰；淘汰后的身份仍走上面的事务核对。
         with self._saved_bindings_lock:
+            if self._pending_bindings.get(binding_id) == payload:
+                _ = self._pending_bindings.pop(binding_id, None)
             self._saved_bindings[binding_id] = payload
             self._saved_bindings.move_to_end(binding_id)
+            while len(self._saved_bindings) > _SAVED_BINDINGS_LIMIT:
+                _ = self._saved_bindings.popitem(last=False)
+
+    def _flush_pending_bindings(self, binding_ids: Iterable[str]) -> None:
+        """在当前写事务内落盘被引用的暂存绑定；提交后再迁入已保存缓存。"""
+        to_flush: list[tuple[str, str]] = []
+        with self._saved_bindings_lock:
+            for binding_id in binding_ids:
+                payload = self._pending_bindings.get(binding_id)
+                if payload is not None:
+                    to_flush.append((binding_id, payload))
+        if not to_flush:
+            return
+        connection = self._connection
+        for binding_id, payload in to_flush:
+            row = connection.execute(
+                "SELECT descriptor FROM bindings WHERE binding_id=?",
+                (binding_id,),
+            ).fetchone()
+            if row is not None:
+                if row[0] != payload:
+                    raise MessageConflict("资源身份已用于另一份 descriptor")
+            else:
+                _ = connection.execute(
+                    "INSERT INTO bindings VALUES (?, ?)", (binding_id, payload)
+                )
+            self._flushed_bindings.append((binding_id, payload))
+
+    def _flush_referenced_pending_bindings(self, payload: str) -> None:
+        with self._saved_bindings_lock:
+            if not self._pending_bindings:
+                return
+            candidates = tuple(self._pending_bindings)
+        referenced = [binding_id for binding_id in candidates if binding_id in payload]
+        if referenced:
+            self._flush_pending_bindings(referenced)
+
+    def _commit_flushed_bindings(self) -> None:
+        if not self._flushed_bindings:
+            return
+        flushed, self._flushed_bindings = self._flushed_bindings, []
+        with self._saved_bindings_lock:
+            for binding_id, payload in flushed:
+                if self._pending_bindings.get(binding_id) == payload:
+                    _ = self._pending_bindings.pop(binding_id, None)
+                self._saved_bindings[binding_id] = payload
+                self._saved_bindings.move_to_end(binding_id)
             while len(self._saved_bindings) > _SAVED_BINDINGS_LIMIT:
                 _ = self._saved_bindings.popitem(last=False)
 
@@ -960,13 +1139,18 @@ class MessageLog:
             cached = self._binding_cache = {}
         value = cached.get(binding_id)
         if value is None:
-            with self._read(snapshot=False):
-                row = self._connection.execute(
-                    "SELECT descriptor FROM bindings WHERE binding_id=?", (binding_id,)
-                ).fetchone()
-            if row is None:
-                raise KeyError(binding_id)
-            value = cached[binding_id] = _json_object(row[0], f"binding {binding_id}")
+            with self._saved_bindings_lock:
+                pending = self._pending_bindings.get(binding_id)
+            if pending is not None:
+                value = cached[binding_id] = _json_object(pending, f"binding {binding_id}")
+            else:
+                with self._read(snapshot=False):
+                    row = self._connection.execute(
+                        "SELECT descriptor FROM bindings WHERE binding_id=?", (binding_id,)
+                    ).fetchone()
+                if row is None:
+                    raise KeyError(binding_id)
+                value = cached[binding_id] = _json_object(row[0], f"binding {binding_id}")
         return value
 
     # 调用者持有 _view_lock；每次发布或复用都重新计时，换会话时旧前缀交还弱引用。
@@ -1052,17 +1236,21 @@ class MessageCatalog:
                 if cached is not None:
                     return cached
             # 2. 每个只读连接按过滤条件各留一份，版本前进后重新查询。
-            where = ["substr(s.key,1,?)=?"]
-            values: list[object] = [len(prefix), prefix]
+            where: list[str] = []
+            values: list[object] = []
+            if prefix:
+                where.append("substr(s.key,1,?)=?")
+                values.extend((len(prefix), prefix))
             if filtered and log._has_deleted:
                 where.append("s.deleted_at IS NULL")
             if visibility is not None:
                 where.append("json_extract(s.attributes,'$.visibility')=?")
                 values.append(visibility)
+            clause = " WHERE " + " AND ".join(where) if where else ""
             rows = connection.execute(
                 "SELECT s.key, COALESCE((SELECT m.seq FROM messages m "
                 "WHERE m.session_key=s.key ORDER BY m.seq DESC LIMIT 1), -1) AS head "
-                "FROM sessions s WHERE " + " AND ".join(where) + " ORDER BY s.key", values,
+                "FROM sessions s" + clause + " ORDER BY s.key", values,
             ).fetchall()
             heads = MappingProxyType({row["key"]: row["head"] for row in rows})
             if read is not None:
@@ -1087,19 +1275,25 @@ class MessageCatalog:
     async def open_input_sources_async(self) -> frozenset[tuple[str, str]]:
         """最后一条 Input 晚于最后一条完结 Output 的（会话，来源）；待回复集合的超集。
 
-        单条聚合只走 (session, source, kind, seq, finish) 覆盖索引，不解码正文，
-        让启动全量核对只碰可能待回复的来源，而不是逐会话读取。
+        已迁移库直接扫描 session_source_state 的部分覆盖索引，常数级返回开放来源；
+        未迁移旧库回退到 (session, source, kind, seq, finish) 覆盖索引聚合。
         """
         self._log._check_async_operation()
 
         def query() -> frozenset[tuple[str, str]]:
             with self._log._read(snapshot=False) as connection:
-                rows = connection.execute(
-                    "SELECT session_key, source FROM messages GROUP BY session_key, source "
-                    "HAVING MAX(CASE WHEN json_extract(body,'$.kind')='input' THEN seq END) > "
-                    "COALESCE(MAX(CASE WHEN json_extract(body,'$.kind')='output' "
-                    "AND json_extract(body,'$.finish') IN ('complete','quiet') THEN seq END), -1)"
-                ).fetchall()
+                if self._log._has_source_state:
+                    rows = connection.execute(
+                        "SELECT session_key, source FROM session_source_state "
+                        "WHERE last_input_seq > last_terminal_output_seq"
+                    ).fetchall()
+                else:
+                    rows = connection.execute(
+                        "SELECT session_key, source FROM messages GROUP BY session_key, source "
+                        "HAVING MAX(CASE WHEN json_extract(body,'$.kind')='input' THEN seq END) > "
+                        "COALESCE(MAX(CASE WHEN json_extract(body,'$.kind')='output' "
+                        "AND json_extract(body,'$.finish') IN ('complete','quiet') THEN seq END), -1)"
+                    ).fetchall()
             return frozenset((row[0], row[1]) for row in rows)
 
         return await run_file_io(query)
@@ -1146,27 +1340,35 @@ class MessageCatalog:
             raise InvalidPage("目录 limit 必须在 1 到 200 之间")
         if visibility not in (None, "listed", "internal"):
             raise InvalidPage("目录 visibility 无效")
-        where = ["substr(s.key,1,?)=?"]
-        values: list[object] = [len(prefix), prefix]
+        where: list[str] = []
+        values: list[object] = []
+        if prefix:
+            where.append("substr(s.key,1,?)=?")
+            values.extend((len(prefix), prefix))
         if self._log._has_deleted:
             where.append("s.deleted_at IS NULL")
         if visibility is not None:
             where.append("json_extract(s.attributes,'$.visibility')=?")
             values.append(visibility)
-        base_where = " AND ".join(where)
+        base_clause = " WHERE " + " AND ".join(where) if where else ""
+        page_where = list(where)
         page_values = list(values)
         if after is not None:
             try:
                 _ = _timestamp(after[0], "Session 目录 cursor")
             except ValueError as error:
                 raise InvalidPage(str(error)) from error
-            where.append("(julianday(s.updated_at)<julianday(?) OR "
-                         "(julianday(s.updated_at)=julianday(?) AND s.key>?))")
+            page_where.append(
+                "(julianday(s.updated_at)<=julianday(?) AND "
+                "(julianday(s.updated_at)<julianday(?) OR s.key>?))"
+            )
             page_values.extend((after[0], after[0], after[1]))
+        page_clause = " WHERE " + " AND ".join(page_where) if page_where else ""
         # 1. CROSS JOIN 固定 page 为外层，避免 SQLite 为 GROUP BY 扫描全部消息。
         sql = """
             WITH page AS MATERIALIZED (
-                SELECT s.*, %s AS title FROM sessions s WHERE %s
+                SELECT s.key, s.created_at, s.updated_at, s.metadata, s.attributes, %s AS title
+                FROM sessions s%s
                 ORDER BY julianday(s.updated_at) DESC, s.key ASC LIMIT ?
             ), stats AS (
                 SELECT m.session_key, COUNT(*) AS message_count,
@@ -1185,21 +1387,23 @@ class MessageCatalog:
             ORDER BY julianday(p.updated_at) DESC, p.key ASC
         """ % (
             "s.title" if self._log._has_title else "NULL",
-            " AND ".join(where),
+            page_clause,
             "m.metadata" if self._log._has_metadata else "'{}'",
         )
         with self._log._read() as connection:
-            total = connection.execute("SELECT COUNT(*) FROM sessions s WHERE " + base_where, values).fetchone()[0]
+            total = connection.execute("SELECT COUNT(*) FROM sessions s" + base_clause, values).fetchone()[0]
             rows = connection.execute(sql, [*page_values, limit + 1]).fetchall()
         # 2. 只返回事实；标题、空会话呈现和历史标签由 adapter 决定。
-        entries = tuple(_session_entry(row) for row in rows[:limit])
+        decode_attrs = self._log._decode_attributes
+        entries = tuple(_session_entry(row, decode_attrs=decode_attrs) for row in rows[:limit])
         cursor = (entries[-1].updated_at.isoformat(), entries[-1].session_id) if len(rows) > limit else None
         return SessionPage(entries, total, cursor)
 
     def snapshot_attributes(self) -> Mapping[str, SessionAttributes]:
         with self._log._read():
             rows = self._log._connection.execute("SELECT key, attributes FROM sessions ORDER BY key").fetchall()
-        return MappingProxyType({row["key"]: decode_attributes(row["attributes"]) for row in rows})
+        decode_attrs = self._log._decode_attributes
+        return MappingProxyType({row["key"]: decode_attrs(row["attributes"]) for row in rows})
 
     @property
     def metadata_epoch(self) -> str:
@@ -1449,20 +1653,7 @@ class MessageReader:
             row = self._log._connection.execute("SELECT attributes FROM sessions WHERE key=?", (self._session_id,)).fetchone()
         if row is None:
             raise ValueError("Session 尚未接纳")
-        raw = row["attributes"]
-        log = self._log
-        with log._decode_lock:
-            cached = log._decoded_attributes.get(raw)
-            if cached is not None:
-                log._decoded_attributes.move_to_end(raw)
-                return cached
-        cached = decode_attributes(raw)
-        with log._decode_lock:
-            log._decoded_attributes[raw] = cached
-            log._decoded_attributes.move_to_end(raw)
-            while len(log._decoded_attributes) > _DECODED_ATTRIBUTES_LIMIT:
-                _ = log._decoded_attributes.popitem(last=False)
-        return cached
+        return self._log._decode_attributes(row["attributes"])
 
     @property
     def deleted(self) -> bool:
@@ -1641,7 +1832,7 @@ class MessageReader:
                     if not rows:
                         return
                     for row in rows:
-                        body = decode_body(row['body'])
+                        body = decode_trusted_body(row['body'])
                         assert isinstance(body, Control)
                         if body.through_seq >= row['seq']:
                             raise ValueError("Control cannot refer to an unaccepted prefix")
@@ -2295,6 +2486,8 @@ class MessageWriter:
                 "INSERT INTO message_attachments (message_id,ordinal,artifact_id) VALUES (?,?,?)",
                 (message_id, ordinal, artifact),
             )
+        if binding_ids:
+            self._log._flush_pending_bindings(binding_ids)
         for binding_id in binding_ids:
             _ = connection.execute(
                 "INSERT INTO message_bindings VALUES (?, ?)",
@@ -2588,6 +2781,8 @@ class OwnerTransaction:
             sort_keys=True,
             allow_nan=False,
         )
+        # 若 owner 记录载荷引用了暂存的 binding_id（如工具执行记录），同事务原子落盘。
+        self._store._log._flush_referenced_pending_bindings(payload)
         # SQL 直接比较版本；保存新值不需要读取或解码旧正文。
         if expected_version is None:
             cursor = self._store._log._connection.execute(
@@ -2685,17 +2880,19 @@ def _late_results(messages: Sequence[Message]) -> bool:
                for message in messages)
 
 
-def _session_entry(row: sqlite3.Row) -> SessionEntry:
+def _session_entry(
+    row: sqlite3.Row, *, decode_attrs: Callable[[str], SessionAttributes] = decode_attributes,
+) -> SessionEntry:
     """目录列与首条 Message 共用数据库快照，标题留给表示边界生成。"""
     key = row["key"]
     first = None if row["first_id"] is None else Message(
         row["first_id"], key, row["first_seq"], _timestamp(row["first_ts"], key),
-        row["first_author"], row["first_source"], decode_body(row["first_body"]),
+        row["first_author"], row["first_source"], decode_trusted_body(row["first_body"]),
         _message_metadata(row["first_metadata"], key, row["first_id"]),
     )
     return SessionEntry(
         key, _timestamp(row["created_at"], key), _timestamp(row["updated_at"], key),
-        decode_attributes(row["attributes"]),
+        decode_attrs(row["attributes"]),
         None if row["metadata"] is None else _json_object(row["metadata"], f"Session {key} metadata"),
         row["head_seq"], row["message_count"], first, row["title"],
     )
@@ -2762,7 +2959,7 @@ def _message(row: sqlite3.Row) -> Message:
         datetime.fromisoformat(row["ts"]),
         row["author"],
         row["source"],
-        decode_body(row["body"]),
+        decode_trusted_body(row["body"]),
         metadata,
     )
 
