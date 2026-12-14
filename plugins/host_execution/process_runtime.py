@@ -12,9 +12,8 @@ import signal
 import subprocess
 import tempfile
 import time
-from collections import deque
 from collections.abc import AsyncIterator
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO, Protocol
@@ -29,6 +28,8 @@ if TYPE_CHECKING:
 
 
 OUTPUT_MAX_BYTES = 1024 * 1024
+_OUTPUT_READ_CHUNK_BYTES = 65536
+_LOG_WRITE_BUFFER_BYTES = 65536
 MAX_EXECUTIONS = 64
 PROTECTED_RECENT_EXECUTIONS = 8
 POST_EXIT_DRAIN_GRACE_S = 0.2
@@ -50,7 +51,7 @@ class HeadTailBuffer:
         self.head_budget = max_bytes // 2
         self.tail_budget = max_bytes - self.head_budget
         self.head = bytearray()
-        self.tail: deque[int] = deque()
+        self.tail = bytearray()
         self.omitted_bytes = 0
 
     @property
@@ -61,26 +62,30 @@ class HeadTailBuffer:
     def total_bytes(self) -> int:
         return self.retained_bytes + self.omitted_bytes
 
-    def push_chunk(self, chunk: bytes | bytearray) -> None:
+    def push_chunk(self, chunk: bytes | bytearray | memoryview) -> None:
         if not chunk:
             return
-        data = bytes(chunk)
         if self.max_bytes == 0:
-            self.omitted_bytes += len(data)
+            self.omitted_bytes += len(chunk)
             return
 
         # 1. 首段一旦填满就保持稳定。
-        remaining_head = max(self.head_budget - len(self.head), 0)
-        head_len = min(remaining_head, len(data))
-        if head_len:
-            self.head.extend(data[:head_len])
+        remaining_head = self.head_budget - len(self.head)
+        if remaining_head <= 0:
+            self._push_to_tail(chunk)
+            return
+        if len(chunk) <= remaining_head:
+            self.head.extend(chunk)
+            return
+        view = memoryview(chunk)
+        self.head.extend(view[:remaining_head])
 
         # 2. 剩余内容只保留最新尾段。
-        self._push_to_tail(data[head_len:])
+        self._push_to_tail(view[remaining_head:])
 
     def push_buffer(self, buffer: HeadTailBuffer) -> None:
-        self.push_chunk(bytes(buffer.head))
-        self.push_chunk(bytes(buffer.tail))
+        self.push_chunk(buffer.head)
+        self.push_chunk(buffer.tail)
         self.omitted_bytes += buffer.omitted_bytes
 
     def to_bytes(self) -> bytes:
@@ -98,27 +103,27 @@ class HeadTailBuffer:
         drained.tail = self.tail
         drained.omitted_bytes = self.omitted_bytes
         self.head = bytearray()
-        self.tail = deque()
+        self.tail = bytearray()
         self.omitted_bytes = 0
         return drained
 
-    def _push_to_tail(self, chunk: bytes) -> None:
+    def _push_to_tail(self, chunk: bytes | bytearray | memoryview) -> None:
         if not chunk:
             return
         if self.tail_budget == 0:
             self.omitted_bytes += len(chunk)
             return
         if len(chunk) >= self.tail_budget:
-            kept = chunk[-self.tail_budget :]
+            view = memoryview(chunk)
+            kept = view[-self.tail_budget :]
             self.omitted_bytes += len(self.tail) + len(chunk) - len(kept)
-            self.tail.clear()
-            self.tail.extend(kept)
+            self.tail = bytearray(kept)
             return
         self.tail.extend(chunk)
-        excess = max(len(self.tail) - self.tail_budget, 0)
-        for _ in range(excess):
-            self.tail.popleft()
-        self.omitted_bytes += excess
+        excess = len(self.tail) - self.tail_budget
+        if excess > 0:
+            del self.tail[:excess]
+            self.omitted_bytes += excess
 
 
 class _ProcessHandle(Protocol):
@@ -500,7 +505,7 @@ class ShellProcessManager:
             suffix=".log",
             dir=self._output_dir,
         )
-        log_file = os.fdopen(log_fd, "wb", buffering=0)
+        log_file = os.fdopen(log_fd, "wb", buffering=_LOG_WRITE_BUFFER_BYTES)
         master_fd: int | None = None
         slave_fd: int | None = None
         try:
@@ -570,14 +575,14 @@ class ShellProcessManager:
             if execution.tty:
                 assert execution.master_fd is not None
                 while True:
-                    chunk = await _read_fd(execution.master_fd, 4096)
+                    chunk = await _read_fd(execution.master_fd, _OUTPUT_READ_CHUNK_BYTES)
                     if not chunk:
                         return
                     await self._append_output(execution, chunk)
             else:
                 assert execution.process.stdout is not None
                 while True:
-                    chunk = await execution.process.stdout.read(4096)
+                    chunk = await execution.process.stdout.read(_OUTPUT_READ_CHUNK_BYTES)
                     if not chunk:
                         return
                     await self._append_output(execution, chunk)
@@ -598,6 +603,8 @@ class ShellProcessManager:
             except asyncio.TimeoutError:
                 reader.cancel()
                 await asyncio.gather(reader, return_exceptions=True)
+            if not execution.log_file.closed:
+                execution.log_file.flush()
         except asyncio.CancelledError:
             reader.cancel()
             await asyncio.gather(reader, return_exceptions=True)
@@ -611,6 +618,9 @@ class ShellProcessManager:
             except Exception as terminate_exc:
                 execution.failure_message += f"；进程终止失败: {terminate_exc}"
         finally:
+            if not execution.log_file.closed:
+                with suppress(OSError, ValueError):
+                    execution.log_file.flush()
             execution.exit_event.set()
             execution.output_closed.set()
             execution.output_event.set()
@@ -708,6 +718,8 @@ class ShellProcessManager:
             finish_reason=execution.finish_reason,
         )
         if alive:
+            if not execution.log_file.closed:
+                execution.log_file.flush()
             execution.last_used = time.monotonic()
             return result
 

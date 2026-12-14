@@ -21,10 +21,9 @@ from typing import Any, AsyncGenerator, Awaitable, Callable, cast
 
 from google.protobuf.message import Message
 
-import grpc
-
 from . import host_bridge_pb2 as pb
 from . import transport
+from .factory import StatusCode
 from .protocol import (
     EXECUTION_ENV_NAMES,
     encode_terminal_info,
@@ -161,11 +160,11 @@ def _rpc[Request: Message, Reply: Message](
         except _ManagerUnavailable as exc:
             self._log_rpc_failure(method, identity.request_id, identity.boot_id,
                                   identity.manager_id, started, exc, "manager_unavailable")
-            await context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(exc))
+            await context.abort(StatusCode.FAILED_PRECONDITION, str(exc))
         except _ManagerNotFound as exc:
             self._log_rpc_failure(method, identity.request_id, identity.boot_id,
                                   identity.manager_id, started, exc, "manager_not_found")
-            await context.abort(grpc.StatusCode.NOT_FOUND, str(exc))
+            await context.abort(StatusCode.NOT_FOUND, str(exc))
         except (KeyError, TypeError, ValueError) as exc:
             self._log_rpc_failure(
                 method,
@@ -176,7 +175,7 @@ def _rpc[Request: Message, Reply: Message](
                 exc,
                 "invalid_argument",
             )
-            await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(exc))
+            await context.abort(StatusCode.INVALID_ARGUMENT, str(exc))
         except PermissionError as exc:
             self._log_rpc_failure(
                 method,
@@ -187,7 +186,7 @@ def _rpc[Request: Message, Reply: Message](
                 exc,
                 "permission_denied",
             )
-            await context.abort(grpc.StatusCode.PERMISSION_DENIED, str(exc))
+            await context.abort(StatusCode.PERMISSION_DENIED, str(exc))
         except Exception as exc:
             self._log_rpc_failure(
                 method,
@@ -198,7 +197,7 @@ def _rpc[Request: Message, Reply: Message](
                 exc,
                 "internal",
             )
-            await context.abort(grpc.StatusCode.INTERNAL, str(exc))
+            await context.abort(StatusCode.INTERNAL, str(exc))
         raise AssertionError("RPC abort returned")
 
     return run

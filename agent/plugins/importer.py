@@ -17,7 +17,7 @@ _HASH_PYC_FLAGS = (0b11).to_bytes(4, "little")
 _PYC_HEADER_SIZE = 16
 
 
-@lru_cache(maxsize=128)
+@lru_cache(maxsize=2048)
 def _compile_source(source: bytes, filename: str) -> CodeType:
     """只复用相同路径和源码的字节码；模块字典与执行副作用仍每次独立。"""
     source_hash = importlib.util.source_hash(source)
@@ -141,14 +141,30 @@ class FreshSourceLoader(importlib.abc.Loader):
 class FreshPluginImporter(importlib.abc.MetaPathFinder):
     def __init__(self) -> None:
         self._roots: dict[str, Path] = {}
+        self._by_top: dict[str, tuple[tuple[str, str, Path], ...]] = {}
 
     def register(self, module_name: str, plugin_root: Path) -> None:
         if not self._roots:
             sys.meta_path.insert(0, self)
-        self._roots[module_name] = plugin_root.resolve(strict=False)
+        resolved = plugin_root.resolve(strict=False)
+        self._roots[module_name] = resolved
+        top = module_name.partition(".")[0]
+        entry = (module_name, f"{module_name}.", resolved)
+        current = self._by_top.get(top, ())
+        updated = [entry if item[0] == module_name else item for item in current]
+        if all(item[0] != module_name for item in current):
+            updated.append(entry)
+        self._by_top[top] = tuple(updated)
 
     def unregister(self, module_name: str) -> None:
         _ = self._roots.pop(module_name, None)
+        top = module_name.partition(".")[0]
+        if top in self._by_top:
+            remaining = tuple(item for item in self._by_top[top] if item[0] != module_name)
+            if remaining:
+                self._by_top[top] = remaining
+            else:
+                del self._by_top[top]
         if not self._roots and self in sys.meta_path:
             sys.meta_path.remove(self)
 
@@ -166,11 +182,19 @@ class FreshPluginImporter(importlib.abc.MetaPathFinder):
         path: object = None,
         target: ModuleType | None = None,
     ):
-        for module_name, plugin_root in self._roots.items():
-            prefix = f"{module_name}."
-            if not fullname.startswith(prefix):
+        top, sep, rest = fullname.partition(".")
+        if not sep:
+            return None
+        entries = self._by_top.get(top)
+        if entries is None:
+            return None
+        for module_name, prefix, plugin_root in entries:
+            if module_name == top:
+                relative = rest.split(".")
+            elif fullname.startswith(prefix):
+                relative = fullname[len(prefix) :].split(".")
+            else:
                 continue
-            relative = fullname.removeprefix(prefix).split(".")
             module_path = plugin_root.joinpath(*relative).with_suffix(".py")
             if module_path.is_file():
                 self._require_inside(plugin_root, module_path)

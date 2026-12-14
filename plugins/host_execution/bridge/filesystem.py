@@ -142,6 +142,8 @@ async def _run_with_file_mutation_lock(
 _READ_MAX_LINES = 400
 _READ_MAX_BYTES = 10_000
 _READ_PROBE_BYTES = 4096
+_SCAN_CHUNK_BYTES = 256 * 1024
+_TEXT_BYTES = bytes({8, 9, 10, 12, 13, *range(32, 127), *range(128, 256)})
 
 
 def _read_image(file_path: Path) -> FileImage:
@@ -159,17 +161,7 @@ def _looks_binary(head: bytes) -> bool:
         return False
     if b"\x00" in head:
         return True
-    allowed = set(b"\t\n\r\f\b")
-    suspicious = 0
-    for byte in head:
-        if byte in allowed:
-            continue
-        if 32 <= byte <= 126:
-            continue
-        if byte >= 128:
-            continue
-        suspicious += 1
-    return suspicious / max(len(head), 1) > 0.3
+    return len(head.translate(None, _TEXT_BYTES)) / len(head) > 0.3
 
 
 def _decode_line(raw: bytes) -> tuple[str, bool]:
@@ -179,31 +171,67 @@ def _decode_line(raw: bytes) -> tuple[str, bool]:
         return raw.decode("utf-8", errors="replace"), True
 
 
+def _scan_text_stream(
+    fh: Any, offset: int, limit: int | None
+) -> tuple[list[str], int, int, bool]:
+    start = max(offset, 0)
+    max_collect = _READ_MAX_LINES + 1 if limit is None else min(max(limit, 0), _READ_MAX_LINES + 1)
+    total_lines = total_bytes = last_byte = 0
+
+    # 1. Skip lines before offset using C-speed chunk newline counting.
+    while total_lines < start:
+        pos_before = fh.tell()
+        chunk = fh.read(_SCAN_CHUNK_BYTES)
+        if not chunk:
+            break
+        nl = chunk.count(b"\n")
+        if total_lines + nl < start:
+            total_lines += nl
+            total_bytes += len(chunk)
+            last_byte = chunk[-1]
+            continue
+        idx = 0
+        for _ in range(start - total_lines):
+            idx = chunk.index(b"\n", idx) + 1
+        total_lines, total_bytes, last_byte = start, total_bytes + idx, 0x0A
+        fh.seek(pos_before + idx)
+        break
+
+    # 2. Decode only the bounded visible window (<= 401 lines / <= 10 KiB).
+    sliced_lines: list[str] = []
+    collected_bytes = 0
+    had_decode_errors = False
+    while len(sliced_lines) < max_collect and collected_bytes <= _READ_MAX_BYTES:
+        raw_line = fh.readline()
+        if not raw_line:
+            break
+        total_lines += 1
+        total_bytes += len(raw_line)
+        last_byte = raw_line[-1]
+        decoded, err = _decode_line(raw_line)
+        had_decode_errors = had_decode_errors or err
+        sliced_lines.append(decoded)
+        collected_bytes += len(raw_line)
+
+    # 3. Count remaining lines and bytes in 256 KiB binary chunks.
+    rem_newlines = rem_bytes = rem_last = 0
+    while chunk := fh.read(_SCAN_CHUNK_BYTES):
+        rem_newlines += chunk.count(b"\n")
+        rem_bytes += len(chunk)
+        rem_last = chunk[-1]
+    if rem_bytes:
+        total_bytes += rem_bytes
+        total_lines += rem_newlines + (1 if rem_last != 0x0A else 0)
+    elif total_bytes > 0 and last_byte != 0x0A and total_lines < start:
+        total_lines += 1
+    return sliced_lines, total_lines, total_bytes, had_decode_errors
+
+
 def _scan_text_file(
     file_path: Path, offset: int, limit: int | None
 ) -> tuple[list[str], int, int, bool]:
-    sliced_lines: list[str] = []
-    total_lines = 0
-    total_bytes = 0
-    had_decode_errors = False
-
     with builtins.open(file_path, "rb") as fh:
-        while True:
-            raw_line = fh.readline()
-            if raw_line == b"":
-                break
-            total_lines += 1
-            total_bytes += len(raw_line)
-            decoded_line, line_had_error = _decode_line(raw_line)
-            had_decode_errors = had_decode_errors or line_had_error
-            line_idx = total_lines - 1
-            if line_idx < offset:
-                continue
-            if limit is not None and len(sliced_lines) >= limit:
-                continue
-            sliced_lines.append(decoded_line)
-
-    return sliced_lines, total_lines, total_bytes, had_decode_errors
+        return _scan_text_stream(fh, offset, limit)
 
 
 def _truncate_numbered_lines(
@@ -342,21 +370,21 @@ class ReadFileOperation(_FileOperation):
 
             with builtins.open(file_path, "rb") as fh:
                 head = fh.read(_READ_PROBE_BYTES)
-            image_mime = detect_supported_image_mime(head)
-            if image_mime:
-                try:
-                    return _read_image(file_path)
-                except ValueError as error:
-                    return FileError(text=f"图片处理失败：{error}")
-            if _looks_binary(head):
-                return FileError(
-                    text=f"错误：{path} 看起来是二进制文件，read_file 仅适合文本和图片。"
-                    "建议改用 shell 搭配 file/xxd/strings 查看。",
+                image_mime = detect_supported_image_mime(head)
+                if image_mime:
+                    try:
+                        return _read_image(file_path)
+                    except ValueError as error:
+                        return FileError(text=f"图片处理失败：{error}")
+                if _looks_binary(head):
+                    return FileError(
+                        text=f"错误：{path} 看起来是二进制文件，read_file 仅适合文本和图片。"
+                        "建议改用 shell 搭配 file/xxd/strings 查看。",
+                    )
+                fh.seek(0)
+                sliced, total_lines, total_bytes, had_decode_errors = _scan_text_stream(
+                    fh, offset, limit
                 )
-
-            sliced, total_lines, total_bytes, had_decode_errors = _scan_text_file(
-                file_path, offset, limit
-            )
 
             # 带行号输出（1-based 显示值，从 offset+1 开始）
             numbered_lines = [

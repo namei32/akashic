@@ -84,6 +84,16 @@ _STRUCTURED_FIELDS = frozenset(
         "tty",
     }
 )
+_SAFE_STRUCTURED_FIELDS = frozenset({
+    "boot_id", "event", "fiber", "generation_id", "measurement",
+    "measurement_unit", "observation_kind", "operation", "operation_id",
+    "outcome", "parent_operation_id", "plugin_entrypoint", "plugin_id",
+    "release_commit",
+})
+_STANDARD_LOG_KEYS = (
+    "timestamp", "level", "service", "logger", "message", "pid", "exception", "stack_info",
+)
+_SAFE_EVENT_MESSAGES: set[str] = set()
 _SECRET_PATTERN = re.compile(
     r"(?i)(authorization|api[-_]?key|token|password|passwd|secret|cookie)"
     r"(\s*[:=]\s*|\s+)([^\s,;]+)"
@@ -106,6 +116,27 @@ diagnostic_request: ContextVar[str | None] = ContextVar(
 diagnostic_execution: ContextVar[str | None] = ContextVar(
     "diagnostic_execution", default=None
 )
+_CONTEXT_VARS: tuple[tuple[str, ContextVar[str | None]], ...] = (
+    ("session", diagnostic_session), ("flow", diagnostic_flow),
+    ("phase", diagnostic_phase), ("turn", diagnostic_turn),
+    ("tick", diagnostic_tick), ("request_id", diagnostic_request),
+    ("execution_id", diagnostic_execution),
+)
+
+_TIMING_ENABLED = False
+_RELEASE_COMMIT: str | None = None
+_BOOT_ID: str | None = None
+
+
+def refresh_logging_env() -> None:
+    """Refresh cached process-level logging environment flags."""
+    global _TIMING_ENABLED, _RELEASE_COMMIT, _BOOT_ID
+    _TIMING_ENABLED = os.environ.get("AKASHIC_TIMING") == "1"
+    _RELEASE_COMMIT = os.environ.get("AKASHIC_RUNTIME_COMMIT") or None
+    _BOOT_ID = os.environ.get("AKASHIC_BOOT_ID") or None
+
+
+refresh_logging_env()
 
 
 class AkashicJsonFormatter(JsonFormatter):
@@ -113,38 +144,45 @@ class AkashicJsonFormatter(JsonFormatter):
 
     def process_log_record(self, log_data: dict[str, Any]) -> dict[str, Any]:
         """Reduce library-extracted data to the owned diagnostic schema."""
+        global _RELEASE_COMMIT, _BOOT_ID
 
         # 1. Normalize standard fields extracted by python-json-logger.
-        document: dict[str, Any] = {
-            key: log_data[key]
-            for key in (
-                "timestamp",
-                "level",
-                "service",
-                "logger",
-                "message",
-                "pid",
-                "exception",
-                "stack_info",
-            )
-            if key in log_data and log_data[key] not in (None, "")
-        }
+        document: dict[str, Any] = {}
+        for key in _STANDARD_LOG_KEYS:
+            value = log_data.get(key)
+            if value is not None and value != "":
+                document[key] = value
         document["level"] = str(document["level"]).lower()
-        document["message"] = _redact(document["message"])
+        raw_fields = log_data.get("akashic_fields")
+        is_mapping = isinstance(raw_fields, dict) or isinstance(raw_fields, Mapping)
+        message = document["message"]
+        if not (
+            is_mapping
+            and isinstance(message, str)
+            and message == raw_fields.get("event")
+            and _is_safe_event_message(message)
+        ):
+            document["message"] = _redact(message)
         if "exception" in document:
             document["exception"] = _redact(document["exception"], keep_tail=True)
         if "stack_info" in document:
             document["stack_info"] = _redact(document["stack_info"])
 
         # 2. Attach context and explicitly owned application fields.
-        document.update(
-            {key: value for key, value in current_diagnostic_context().items() if value}
-        )
-        raw_fields = log_data.get("akashic_fields", {})
-        if isinstance(raw_fields, Mapping):
+        for key, var in _CONTEXT_VARS:
+            if ctx_value := var.get():
+                document[key] = ctx_value
+        if is_mapping:
             fields = cast(Mapping[str, object], raw_fields)
             for key, value in fields.items():
-                if key in _STRUCTURED_FIELDS and value is not None and value != "":
+                if value is None or value == "":
+                    continue
+                if key in _SAFE_STRUCTURED_FIELDS:
+                    if isinstance(value, str) and len(value) <= _MAX_LOG_TEXT and "\x00" not in value:
+                        document[key] = value
+                    else:
+                        document[key] = _bounded_value(value)
+                elif key in _STRUCTURED_FIELDS:
                     document[key] = _bounded_value(value)
         if "event" not in document:
             diagnostic = _DIAGNOSTIC_EVENT_PATTERN.match(str(document["message"]))
@@ -153,17 +191,21 @@ class AkashicJsonFormatter(JsonFormatter):
                 document["operation"] = diagnostic.group("operation")
 
         # 3. Add immutable process identity supplied by the runtime.
-        release_commit = os.environ.get("AKASHIC_RUNTIME_COMMIT")
-        boot_id = os.environ.get("AKASHIC_BOOT_ID")
-        if release_commit and "release_commit" not in document:
-            document["release_commit"] = release_commit
-        if boot_id and "boot_id" not in document:
-            document["boot_id"] = boot_id
+        if _RELEASE_COMMIT is None and (val := os.environ.get("AKASHIC_RUNTIME_COMMIT")):
+            _RELEASE_COMMIT = val
+        if _BOOT_ID is None and (val := os.environ.get("AKASHIC_BOOT_ID")):
+            _BOOT_ID = val
+        if _RELEASE_COMMIT and "release_commit" not in document:
+            document["release_commit"] = _RELEASE_COMMIT
+        if _BOOT_ID and "boot_id" not in document:
+            document["boot_id"] = _BOOT_ID
         return document
 
 
 def configure_logging() -> None:
     """Configure stderr logging from the process environment."""
+
+    refresh_logging_env()
 
     level_name = os.environ.get("AKASHIC_LOG_LEVEL", "INFO").upper()
     level = getattr(logging, level_name, None)
@@ -214,13 +256,16 @@ def log_event(
 ) -> None:
     """Emit one allow-listed event without attaching arbitrary payloads."""
 
-    unknown = set(fields) - _STRUCTURED_FIELDS
-    if unknown:
+    if not (fields.keys() <= _STRUCTURED_FIELDS):
+        unknown = set(fields) - _STRUCTURED_FIELDS
         raise ValueError(f"未知结构化日志字段: {', '.join(sorted(unknown))}")
+    if isinstance(level, int) and not logger.isEnabledFor(level):
+        return
+    fields["event"] = event
     logger.log(
         level,
         message or event,
-        extra={"akashic_fields": {"event": event, **fields}},
+        extra={"akashic_fields": fields},
         exc_info=exc_info,
     )
 
@@ -229,7 +274,7 @@ def log_timing(phase: str, *, session_id: str = "", source: str = "",
                operation_id: str = "", request_id: str = "", parent_operation_id: str = "",
                counts: Mapping[str, int] | None = None) -> None:
     """按需记录无正文的链路时刻；同主机单调时钟用于跨进程耗时对账。"""
-    if os.environ.get("AKASHIC_TIMING") != "1":
+    if not _TIMING_ENABLED:
         return
     log_event(logging.getLogger("akashic.timing"), logging.INFO, "runtime.timing",
               phase=phase, session_id=session_id, source=source,
@@ -299,12 +344,21 @@ def _clean(value: object) -> str:
     return text.replace('"', "'")
 
 
+def _is_safe_event_message(message: str) -> bool:
+    if message in _SAFE_EVENT_MESSAGES:
+        return True
+    if (len(message) <= _MAX_LOG_TEXT and "\x00" not in message
+            and ":" not in message and "=" not in message and message.split() == [message]):
+        if len(_SAFE_EVENT_MESSAGES) < 512:
+            _SAFE_EVENT_MESSAGES.add(message)
+        return True
+    return False
+
+
 def _redact(value: object, *, keep_tail: bool = False) -> str:
     """Remove secrets before bounding text; exception tails retain the final cause."""
     text = str(value).replace("\x00", "�")
-    text = _SECRET_PATTERN.sub(
-        lambda match: f"{match.group(1)}{match.group(2)}[REDACTED]", text
-    )
+    text = _SECRET_PATTERN.sub(r"\1\2[REDACTED]", text)
     if len(text) > _MAX_LOG_TEXT:
         if keep_tail:
             marker = "\n…[truncated]…\n"

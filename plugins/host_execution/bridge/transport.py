@@ -10,33 +10,50 @@ import struct
 from pathlib import Path
 from typing import Any
 
-import grpc
 from google.protobuf.message import DecodeError, Message
 from google.protobuf.message_factory import GetMessageClass
 
 from . import host_bridge_pb2 as pb
+from .factory import StatusCode, coerce_status_code
+
+
+@dataclass(frozen=True, slots=True)
+class _MethodSpec:
+    index: int
+    name: str
+    input_cls: Any
+    output_cls: Any
+
 
 _HEADER = struct.Struct("!IBBQ")
 _HELLO, _REQUEST, _REPLY, _CANCEL = range(4)
 _MAX_BYTES = 16 * 1024 * 1024
 _MAX_CALLS = 128
 _BUSINESS_METHODS = {"Exec", "WriteStdin", "FileTool"}
-_METHODS = tuple(pb.DESCRIPTOR.services_by_name["HostBridge"].methods)
-_BY_NAME = {method.name: (index + 1, method) for index, method in enumerate(_METHODS)}
-_CODES = {code.value[0]: code for code in grpc.StatusCode}
+_METHODS = tuple(
+    _MethodSpec(
+        index=index + 1,
+        name=method.name,
+        input_cls=GetMessageClass(method.input_type),
+        output_cls=GetMessageClass(method.output_type),
+    )
+    for index, method in enumerate(pb.DESCRIPTOR.services_by_name["HostBridge"].methods)
+)
+_BY_NAME = {spec.name: spec for spec in _METHODS}
+_CODES = {int(code): code for code in StatusCode}
 logger = logging.getLogger(__name__)
 
 
 class RpcError(RuntimeError):
-    def __init__(self, code: grpc.StatusCode, detail: str) -> None:
+    def __init__(self, code: StatusCode | int, detail: str) -> None:
         super().__init__(detail)
-        self.code = code
+        self.code = coerce_status_code(code)
         self.detail = detail
 
 
 def _frame(kind: int, code: int, call_id: int, payload: bytes = b"") -> tuple[bytes, ...]:
     if len(payload) > _MAX_BYTES:
-        raise RpcError(grpc.StatusCode.RESOURCE_EXHAUSTED, "Host Bridge 消息超过 16 MiB")
+        raise RpcError(StatusCode.RESOURCE_EXHAUSTED, "Host Bridge 消息超过 16 MiB")
     header = _HEADER.pack(len(payload), kind, code, call_id)
     # 空尾段会让旧版 asyncio.writelines 的发送队列无法排空（CPython #155888）。
     return (header, payload) if payload else (header,)
@@ -45,7 +62,7 @@ def _frame(kind: int, code: int, call_id: int, payload: bytes = b"") -> tuple[by
 def _header(data: bytes) -> tuple[int, int, int, int]:
     size, kind, code, call_id = _HEADER.unpack(data)
     if size > _MAX_BYTES or kind not in {_HELLO, _REQUEST, _REPLY, _CANCEL}:
-        raise RpcError(grpc.StatusCode.INVALID_ARGUMENT, "Host Bridge 帧无效")
+        raise RpcError(StatusCode.INVALID_ARGUMENT, "Host Bridge 帧无效")
     return size, kind, code, call_id
 
 
@@ -59,7 +76,7 @@ class RpcContext:
     """认证仍由 service 在每次请求入口检查，连接只保存原始凭据。"""
     authorization: str
 
-    async def abort(self, code: grpc.StatusCode, detail: str) -> None:
+    async def abort(self, code: StatusCode | int, detail: str) -> None:
         raise RpcError(code, detail)
 
 
@@ -68,6 +85,7 @@ class _Connection:
     reader: asyncio.StreamReader
     writer: asyncio.StreamWriter
     pending: dict[int, asyncio.Future[tuple[int, bytes]]] = field(default_factory=dict)
+    write_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     task: asyncio.Task[None] | None = None
 
 
@@ -94,7 +112,7 @@ class Channel:
         """为后续新调用建立连接，旧连接的等待不会迁移或重放。"""
         async with self._lock:
             if self._closed:
-                raise RpcError(grpc.StatusCode.UNAVAILABLE, "Host Bridge channel 已关闭")
+                raise RpcError(StatusCode.UNAVAILABLE, "Host Bridge channel 已关闭")
             if self._connection is None:
                 hello = _frame(_HELLO, 0, 0, f"Bearer {self.token}".encode())
                 reader, writer = await asyncio.open_unix_connection(self.path, limit=1024 * 1024)
@@ -112,12 +130,12 @@ class Channel:
 
     async def _receive(self, connection: _Connection) -> None:
         """按调用编号分发响应；连接关闭会明确失败所有尚未完成的调用。"""
-        error = RpcError(grpc.StatusCode.UNAVAILABLE, "Host Bridge 连接已断开，操作状态可能未知")
+        error = RpcError(StatusCode.UNAVAILABLE, "Host Bridge 连接已断开，操作状态可能未知")
         try:
             while True:
                 kind, code, call_id, payload = await _read(connection.reader)
                 if kind != _REPLY or code not in _CODES or not 0 < call_id <= self._next_id:
-                    raise RpcError(grpc.StatusCode.INTERNAL, "Host Bridge 响应帧无效")
+                    raise RpcError(StatusCode.INTERNAL, "Host Bridge 响应帧无效")
                 future = connection.pending.get(call_id)
                 # 调用取消后，服务端仍可能已经发送终态；响应不能交给后续调用。
                 if future is not None and not future.done():
@@ -136,7 +154,7 @@ class Channel:
 
     async def call(self, method: str, request: Message, *, timeout: float | None = None) -> Any:
         """发送一次请求，独立等待响应；取消和 deadline 只停止这次远程等待。"""
-        index, descriptor = _BY_NAME[method]
+        spec = _BY_NAME[method]
         connection = None
         call_id = 0
         try:
@@ -147,22 +165,23 @@ class Channel:
                 self._next_id += 1
                 call_id = self._next_id
                 future = asyncio.get_running_loop().create_future()
-                payload = _frame(_REQUEST, index, call_id, request.SerializeToString())
+                payload = _frame(_REQUEST, spec.index, call_id, request.SerializeToString())
                 connection.pending[call_id] = future
-                connection.writer.writelines(payload)
-                await connection.writer.drain()
+                async with connection.write_lock:
+                    connection.writer.writelines(payload)
+                    await connection.writer.drain()
                 code, response = await future
                 if code:
                     raise RpcError(_CODES[code], response.decode("utf-8"))
-                return GetMessageClass(descriptor.output_type).FromString(response)
+                return spec.output_cls.FromString(response)
         except TimeoutError as exc:
             _cancel(connection, call_id)
-            raise RpcError(grpc.StatusCode.DEADLINE_EXCEEDED, "Host Bridge 请求超时，操作状态可能未知") from exc
+            raise RpcError(StatusCode.DEADLINE_EXCEEDED, "Host Bridge 请求超时，操作状态可能未知") from exc
         except asyncio.CancelledError:
             _cancel(connection, call_id)
             raise
         except OSError as exc:
-            raise RpcError(grpc.StatusCode.UNAVAILABLE, str(exc)) from exc
+            raise RpcError(StatusCode.UNAVAILABLE, str(exc)) from exc
         finally:
             if connection is not None:
                 connection.pending.pop(call_id, None)
@@ -187,28 +206,28 @@ def call_sync(path: Path, token: str, method: str, request: Message, timeout: fl
         while len(data) < size:
             chunk = stream.recv(size - len(data))
             if not chunk:
-                raise RpcError(grpc.StatusCode.UNAVAILABLE, "Host Bridge 连接已断开")
+                raise RpcError(StatusCode.UNAVAILABLE, "Host Bridge 连接已断开")
             data.extend(chunk)
         return bytes(data)
 
-    index, descriptor = _BY_NAME[method]
+    spec = _BY_NAME[method]
     try:
         with socket.socket(socket.AF_UNIX) as stream:
             stream.settimeout(timeout)
             stream.connect(str(path))
             stream.sendall(b"".join((*_frame(_HELLO, 0, 0, f"Bearer {token}".encode()),
-                                    *_frame(_REQUEST, index, 1, request.SerializeToString()))))
+                                    *_frame(_REQUEST, spec.index, 1, request.SerializeToString()))))
             size, kind, code, call_id = _header(read_exact(stream, _HEADER.size))
             if kind != _REPLY or call_id != 1 or code not in _CODES:
-                raise RpcError(grpc.StatusCode.INTERNAL, "Host Bridge 响应帧无效")
+                raise RpcError(StatusCode.INTERNAL, "Host Bridge 响应帧无效")
             payload = read_exact(stream, size)
             if code:
                 raise RpcError(_CODES[code], payload.decode("utf-8"))
-            return GetMessageClass(descriptor.output_type).FromString(payload)
+            return spec.output_cls.FromString(payload)
     except TimeoutError as exc:
-        raise RpcError(grpc.StatusCode.DEADLINE_EXCEEDED, str(exc)) from exc
+        raise RpcError(StatusCode.DEADLINE_EXCEEDED, str(exc)) from exc
     except OSError as exc:
-        raise RpcError(grpc.StatusCode.UNAVAILABLE, str(exc)) from exc
+        raise RpcError(StatusCode.UNAVAILABLE, str(exc)) from exc
 
 
 class Server:
@@ -244,10 +263,11 @@ class Server:
     async def _serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         """每个连接独立跟踪在途 RPC，取消仍能越过其他正在等待的请求。"""
         active: dict[int, asyncio.Task[None]] = {}
+        write_lock = asyncio.Lock()
         try:
             kind, code, call_id, payload = await _read(reader)
             if (kind, code, call_id) != (_HELLO, 0, 0):
-                raise RpcError(grpc.StatusCode.INVALID_ARGUMENT, "Host Bridge 缺少连接凭据")
+                raise RpcError(StatusCode.INVALID_ARGUMENT, "Host Bridge 缺少连接凭据")
             context = RpcContext(payload.decode("utf-8"))
             while True:
                 kind, code, call_id, payload = await _read(reader)
@@ -256,12 +276,13 @@ class Server:
                         task.cancel()
                     continue
                 if kind != _REQUEST or not 1 <= code <= len(_METHODS) or not call_id or call_id in active:
-                    raise RpcError(grpc.StatusCode.INVALID_ARGUMENT, "Host Bridge 请求帧无效")
+                    raise RpcError(StatusCode.INVALID_ARGUMENT, "Host Bridge 请求帧无效")
                 if len(active) >= _MAX_CALLS and _METHODS[code - 1].name in _BUSINESS_METHODS:
-                    writer.writelines(_frame(_REPLY, grpc.StatusCode.RESOURCE_EXHAUSTED.value[0], call_id, b"too many active calls"))
-                    await writer.drain()
+                    async with write_lock:
+                        writer.writelines(_frame(_REPLY, StatusCode.RESOURCE_EXHAUSTED, call_id, b"too many active calls"))
+                        await writer.drain()
                     continue
-                task = asyncio.create_task(self._dispatch(code, call_id, payload, context, writer))
+                task = asyncio.create_task(self._dispatch(code, call_id, payload, context, writer, write_lock))
                 active[call_id] = task
                 task.add_done_callback(lambda done, key=call_id: active.pop(key))
         except (OSError, asyncio.IncompleteReadError):
@@ -281,24 +302,26 @@ class Server:
             except OSError:
                 pass
 
-    async def _dispatch(self, code: int, call_id: int, payload: bytes, context: RpcContext, writer: asyncio.StreamWriter) -> None:
+    async def _dispatch(self, code: int, call_id: int, payload: bytes, context: RpcContext,
+                        writer: asyncio.StreamWriter, write_lock: asyncio.Lock) -> None:
         """字段校验、身份和领域错误继续由原 RPC handler 负责。"""
-        descriptor = _METHODS[code - 1]
+        spec = _METHODS[code - 1]
         try:
             try:
-                request = GetMessageClass(descriptor.input_type).FromString(payload)
+                request = spec.input_cls.FromString(payload)
             except DecodeError as exc:
-                raise RpcError(grpc.StatusCode.INVALID_ARGUMENT, "Host Bridge Protobuf 消息无效") from exc
-            response = await getattr(self.service, descriptor.name)(request, context)
+                raise RpcError(StatusCode.INVALID_ARGUMENT, "Host Bridge Protobuf 消息无效") from exc
+            response = await getattr(self.service, spec.name)(request, context)
             frame = _frame(_REPLY, 0, call_id, response.SerializeToString())
         except RpcError as exc:
-            frame = _frame(_REPLY, exc.code.value[0], call_id, exc.detail.encode("utf-8"))
+            frame = _frame(_REPLY, int(exc.code), call_id, exc.detail.encode("utf-8"))
         except Exception as exc:
-            logger.exception("Host Bridge 响应编码失败: %s", descriptor.name)
-            frame = _frame(_REPLY, grpc.StatusCode.INTERNAL.value[0], call_id, str(exc).encode("utf-8"))
+            logger.exception("Host Bridge 响应编码失败: %s", spec.name)
+            frame = _frame(_REPLY, StatusCode.INTERNAL, call_id, str(exc).encode("utf-8"))
         try:
-            writer.writelines(frame)
-            await writer.drain()
+            async with write_lock:
+                writer.writelines(frame)
+                await writer.drain()
         except OSError:
             # 连接读循环负责关闭和取消其余等待；不重发已执行操作。
             writer.close()
