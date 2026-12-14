@@ -68,9 +68,10 @@ MESSAGE_SOURCE_INDEX_SCHEMA = """CREATE INDEX IF NOT EXISTS message_source_seq
 # 小行强缓存：每轮重复读取的近期消息不再依赖调用者持有引用；上界约 512×8KB。
 _DECODE_STRONG_LIMIT = 512
 _DECODE_STRONG_BODY = 8192
-# 附件引用备忘：长会话一次材料准备就引用全部历史 id，容量小于历史时
-# FIFO 必抖穿且每轮重查；值多为共享空元组，32768 条约占几 MB。
-_ATTACHMENT_MEMO_SIZE = 32768
+# 附件引用备忘：OrderedDict LRU 上限 4096，按最近使用保留热消息附件映射。
+_ATTACHMENT_MEMO_SIZE = 4096
+# Session 属性解码缓存：OrderedDict LRU 上限 4096，防止长周期多会话无限增长。
+_DECODED_ATTRIBUTES_LIMIT = 4096
 # 已确认绑定的进程内核对：每个 payload 约 0.2–1KB，256 条覆盖每轮工具菜单与近期摘要。
 _SAVED_BINDINGS_LIMIT = 256
 # 共享读面的短暂保留：同一轮先后到达的全史读者（改动记录、回复选择）共用一次解码；
@@ -369,6 +370,10 @@ class _BorrowedRead:
                 try:
                     connection.row_factory = sqlite3.Row
                     _ = connection.execute("PRAGMA query_only=ON")
+                    _ = connection.execute("PRAGMA busy_timeout=30000")
+                    _ = connection.execute("PRAGMA cache_size=-16384")
+                    _ = connection.execute("PRAGMA mmap_size=268435456")
+                    _ = connection.execute("PRAGMA temp_store=MEMORY")
                 except BaseException:
                     connection.close()
                     raise
@@ -438,11 +443,11 @@ class MessageLog:
         self._decoded: WeakValueDictionary[tuple[object, ...], Message] = WeakValueDictionary()
         self._decoded_strong: dict[tuple[object, ...], Message] = {}
         self._decoded_owners: dict[tuple[object, ...], OwnerRecord] = {}
-        self._decoded_attributes: dict[str, SessionAttributes] = {}
+        self._decoded_attributes: OrderedDict[str, SessionAttributes] = OrderedDict()
         # 已提交消息的附件绑定只随消息同事务写入、本层不再变更；按 (Session, message_id)
         # 备忘查询结果，每轮材料准备只读取新增消息，由 _decode_lock 保护。键含 Session：
         # 命中缓存也不能绕过 reader 的会话授权。
-        self._attachment_memo: dict[tuple[str, str], tuple[AttachmentRef, ...]] = {}
+        self._attachment_memo: OrderedDict[tuple[str, str], tuple[AttachmentRef, ...]] = OrderedDict()
         self._reads = _ReadLocal()
         self._path = Path(path).resolve()
         # 查找索引是派生数据，放在库旁边的独立目录，删掉只会让下次首查重建。
@@ -464,15 +469,19 @@ class MessageLog:
         self._listeners: dict[asyncio.Event, tuple[asyncio.AbstractEventLoop, tuple[type[Body], ...] | None]] = {}
         self._writer_connection = sqlite3.connect(str(path), check_same_thread=False)
         self._connection.row_factory = sqlite3.Row
-        _ = self._connection.execute("PRAGMA foreign_keys=ON")
         try:
+            _ = self._connection.execute("PRAGMA busy_timeout=30000")
+            _ = self._connection.execute("PRAGMA foreign_keys=ON")
             _check_schema(self._connection)
             # WAL lets a pinned history read coexist with short committed writes.
             mode = self._connection.execute("PRAGMA journal_mode=WAL").fetchone()[0]
             if mode != "wal":
                 raise RuntimeError("MessageLog requires a file-backed WAL database")
             # 普通进程崩溃保留提交；宿主故障可能丢失尾部事务，保证边界见 ADR-0099。
-            self._connection.execute("PRAGMA synchronous=NORMAL")
+            _ = self._connection.execute("PRAGMA synchronous=NORMAL")
+            _ = self._connection.execute("PRAGMA cache_size=-65536")
+            _ = self._connection.execute("PRAGMA mmap_size=268435456")
+            _ = self._connection.execute("PRAGMA temp_store=MEMORY")
             fresh = (
                 self._connection.execute(
                     "SELECT 1 FROM sqlite_master WHERE name='messages'"
@@ -1441,10 +1450,18 @@ class MessageReader:
         if row is None:
             raise ValueError("Session 尚未接纳")
         raw = row["attributes"]
-        cached = self._log._decoded_attributes.get(raw)
-        if cached is None:
-            cached = decode_attributes(raw)
-            self._log._decoded_attributes[raw] = cached
+        log = self._log
+        with log._decode_lock:
+            cached = log._decoded_attributes.get(raw)
+            if cached is not None:
+                log._decoded_attributes.move_to_end(raw)
+                return cached
+        cached = decode_attributes(raw)
+        with log._decode_lock:
+            log._decoded_attributes[raw] = cached
+            log._decoded_attributes.move_to_end(raw)
+            while len(log._decoded_attributes) > _DECODED_ATTRIBUTES_LIMIT:
+                _ = log._decoded_attributes.popitem(last=False)
         return cached
 
     @property
@@ -1794,8 +1811,10 @@ class MessageReader:
         resolved: dict[str, tuple[AttachmentRef, ...]] = {}
         with log._decode_lock:
             for identity in identities:
-                cached = memo.get((self._session_id, identity))
+                key = (self._session_id, identity)
+                cached = memo.get(key)
                 if cached is not None:
+                    memo.move_to_end(key)
                     resolved[identity] = cached
         missing = tuple(identity for identity in identities if identity not in resolved)
         if missing:
@@ -1823,9 +1842,11 @@ class MessageReader:
             # 回填与容量维护仍在锁内，但淘汰不再影响本次返回结果。
             with log._decode_lock:
                 for identity in missing:
-                    memo[(self._session_id, identity)] = resolved[identity]
+                    key = (self._session_id, identity)
+                    memo[key] = resolved[identity]
+                    memo.move_to_end(key)
                 while len(memo) > _ATTACHMENT_MEMO_SIZE:
-                    _ = memo.pop(next(iter(memo)))
+                    _ = memo.popitem(last=False)
         return tuple(ref for identity in message_ids for ref in resolved[identity])
 
     def head(self, *, source: str | None = None) -> int:
@@ -2416,16 +2437,18 @@ class OwnerStore:
 
     def _decode(self, row: sqlite3.Row) -> OwnerRecord:
         """复用当前 SQL 行相同的不可变记录；有界强缓存不受调用者引用周期影响。"""
-        key = (row["version"], row["value"])
+        value = row["value"]
+        if not isinstance(value, str) or len(value) > _DECODE_STRONG_BODY:
+            return _owner_record(row)
+        key = (row["version"], value)
         with self._log._decode_lock:
             record = self._log._decoded_owners.get(key)
         if record is None:
             record = _owner_record(row)
-            if len(row["value"]) <= _DECODE_STRONG_BODY:
-                with self._log._decode_lock:
-                    if len(self._log._decoded_owners) >= _DECODE_STRONG_LIMIT:
-                        self._log._decoded_owners.pop(next(iter(self._log._decoded_owners)))
-                    self._log._decoded_owners[key] = record
+            with self._log._decode_lock:
+                if len(self._log._decoded_owners) >= _DECODE_STRONG_LIMIT:
+                    self._log._decoded_owners.pop(next(iter(self._log._decoded_owners)))
+                self._log._decoded_owners[key] = record
         return record
 
     def list(self) -> tuple[tuple[str, OwnerRecord], ...]:

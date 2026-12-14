@@ -10,6 +10,7 @@ from contextlib import asynccontextmanager, closing
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, AsyncIterator, Callable, cast
+from urllib.parse import quote
 
 from core.common.file_io import run_file_io
 from plugins.models.contract import AuthenticationError
@@ -53,7 +54,10 @@ class StoredCredentialHandle:
 
     def _read(self) -> Mapping[str, str]:
         _check_private_file(self._path)
-        with closing(sqlite3.connect(self._path)) as connection:
+        encoded = quote(self._path.as_posix(), safe="/:")
+        with closing(sqlite3.connect(f"file:{encoded}?mode=ro", uri=True)) as connection:
+            connection.execute("PRAGMA query_only = ON")
+            connection.execute("PRAGMA busy_timeout = 30000")
             row = connection.execute(
                 """
                 SELECT auth_kind, auth_payload
@@ -79,7 +83,12 @@ class StoredCredentialHandle:
     def _refresh(self, payload: Mapping[str, str], encoded: str) -> None:
         _check_private_file(self._path)
         with closing(sqlite3.connect(self._path)) as connection:
+            connection.execute("PRAGMA busy_timeout = 30000")
             connection.execute("PRAGMA foreign_keys = ON")
+            connection.execute("PRAGMA synchronous = NORMAL")
+            connection.execute("PRAGMA cache_size = -16384")
+            connection.execute("PRAGMA mmap_size = 134217728")
+            connection.execute("PRAGMA temp_store = MEMORY")
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
                 """

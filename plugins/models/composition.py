@@ -11,6 +11,7 @@ from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
+from urllib.parse import quote
 
 from .contract import ModelRequest, message_size
 
@@ -94,9 +95,25 @@ class CompositionLog:
     # 每次连接都确认表在：文件被删掉后下次写入原地重建，不靠进程内的「已建表」标记。
     def _connect(self, *, check_same_thread: bool = True) -> sqlite3.Connection:
         connection = sqlite3.connect(self._path, check_same_thread=check_same_thread)
-        _ = connection.execute(
-            "CREATE TABLE IF NOT EXISTS composition (call_id TEXT PRIMARY KEY, recorded_at TEXT NOT NULL, parts TEXT NOT NULL)")
-        _ = connection.execute("CREATE INDEX IF NOT EXISTS composition_recorded ON composition (recorded_at)")
+        try:
+            _ = connection.execute("PRAGMA busy_timeout=30000")
+            _ = connection.execute(
+                "CREATE TABLE IF NOT EXISTS composition (call_id TEXT PRIMARY KEY, recorded_at TEXT NOT NULL, parts TEXT NOT NULL)")
+            _ = connection.execute("CREATE INDEX IF NOT EXISTS composition_recorded ON composition (recorded_at)")
+        except BaseException:
+            connection.close()
+            raise
+        return connection
+
+    def _connect_ro(self) -> sqlite3.Connection:
+        encoded = quote(self._path.as_posix(), safe="/:")
+        connection = sqlite3.connect(f"file:{encoded}?mode=ro", uri=True)
+        try:
+            _ = connection.execute("PRAGMA query_only=ON")
+            _ = connection.execute("PRAGMA busy_timeout=30000")
+        except BaseException:
+            connection.close()
+            raise
         return connection
 
     # 每次模型调用都写一行：常驻 WAL 连接、NORMAL 同步，提交不等 fsync；丢最后几行构成只少几轮统计。
@@ -107,8 +124,13 @@ class CompositionLog:
             self._writer = None
         if self._writer is None:
             connection = self._connect(check_same_thread=False)
-            _ = connection.execute("PRAGMA journal_mode=WAL")
-            _ = connection.execute("PRAGMA synchronous=NORMAL")
+            try:
+                _ = connection.execute("PRAGMA journal_mode=WAL")
+                _ = connection.execute("PRAGMA synchronous=NORMAL")
+                _ = connection.execute("PRAGMA temp_store=MEMORY")
+            except BaseException:
+                connection.close()
+                raise
             self._writer = connection
         return self._writer
 
@@ -136,14 +158,14 @@ class CompositionLog:
     def first(self) -> str | None:
         if not self._path.exists():
             return None
-        with closing(sqlite3.connect(f"file:{self._path}?mode=ro", uri=True)) as connection:
+        with closing(self._connect_ro()) as connection:
             return cast(str | None, connection.execute("SELECT min(recorded_at) FROM composition").fetchone()[0])
 
     # 某时刻之后最近的至多 limit 条构成；只读不持写锁，面板查询不拖住调用结算时的 put()。
     def since(self, moment: str, limit: int) -> list[tuple[str, Parts]]:
         if not self._path.exists():
             return []
-        with closing(sqlite3.connect(f"file:{self._path}?mode=ro", uri=True)) as connection:
+        with closing(self._connect_ro()) as connection:
             rows = connection.execute(
                 "SELECT call_id, parts FROM composition WHERE recorded_at >= ? ORDER BY recorded_at DESC LIMIT ?",
                 (moment, limit))
@@ -154,7 +176,7 @@ class CompositionLog:
         if not ids or not self._path.exists():
             return {}
         found: dict[str, Parts] = {}
-        with self._lock, closing(self._connect()) as connection:
+        with closing(self._connect_ro()) as connection:
             for start in range(0, len(ids), 500):
                 chunk = ids[start:start + 500]
                 rows = connection.execute(

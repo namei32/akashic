@@ -122,8 +122,11 @@ class ArtifactStore:
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(str(path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
-        _ = self._conn.execute("PRAGMA foreign_keys=ON")
         try:
+            _ = self._conn.execute("PRAGMA busy_timeout=30000")
+            _ = self._conn.execute("PRAGMA foreign_keys=ON")
+            _ = self._conn.execute("PRAGMA synchronous=NORMAL")
+            _ = self._conn.execute("PRAGMA temp_store=MEMORY")
             with self._conn:
                 # 1. 两个表只有一条已知 lineage，拒绝部分损坏或未知约束。
                 _ = self._conn.execute("BEGIN IMMEDIATE")
