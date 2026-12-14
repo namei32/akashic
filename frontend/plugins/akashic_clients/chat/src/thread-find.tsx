@@ -45,6 +45,7 @@ export interface FindSnapshot {
 export interface FindHost {
   sessionId: string;
   reveal: (seq: number) => Promise<void>;
+  ensureMounted?: (messageId: string) => boolean;
 }
 
 // 同一文档只有一个聊天：区域、查询与时间线定位放在模块里，折叠组件不必穿过整棵消息树拿上下文。
@@ -276,6 +277,7 @@ class FindSession {
     this.emit({ active: index, local: 0, localCount: 0 });
     try { await this.host.reveal(hit.seq); }
     catch (error) { this.emit({ error: error instanceof Error ? error.message : String(error) }); return; }
+    this.host.ensureMounted?.(hit.messageId);
     await nextFrame();
     if (ticket !== this.jump || !this.root) return;
     let element = messageElement(this.root, hit.messageId);
