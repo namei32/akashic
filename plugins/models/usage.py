@@ -38,6 +38,14 @@ InsightOrder = Literal["input", "context", "recent"]
 # 检查点里存的是按当前计数规则算好的结果：改了计数规则（什么算计入、预览、分桶）必须加一，旧结果随之丢弃重算。
 # 主动来源集合由插件声明，随检查点一起保存；声明变化时同样丢弃重算。
 _CHECKPOINT_SCHEMA = 3
+_CHECKPOINT_DDL = (
+    "CREATE TABLE IF NOT EXISTS heads (session_id TEXT PRIMARY KEY, head INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS sources (session_id TEXT, source TEXT, after_seq INTEGER NOT NULL, "
+    "totals TEXT NOT NULL, recent TEXT NOT NULL, buckets TEXT NOT NULL, PRIMARY KEY (session_id, source))",
+    "CREATE TABLE IF NOT EXISTS outputs (session_id TEXT, source TEXT, message_id TEXT, "
+    "tokens INTEGER NOT NULL, PRIMARY KEY (session_id, message_id))",
+    "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+)
 
 logger = logging.getLogger(__name__)
 
@@ -127,6 +135,14 @@ class _Checkpoint:
 
     def __init__(self, path: Path) -> None:
         self._path = path
+        self._initialized_key: tuple[int, int] | None = None
+
+    def _file_key(self) -> tuple[int, int] | None:
+        try:
+            stat = self._path.stat()
+        except OSError:
+            return None
+        return (stat.st_dev, stat.st_ino)
 
     # 版本或主动来源声明不符、文件损坏时丢弃整份检查点，由下一次扫描重建。
     def load(self, proactive: frozenset[str]) -> tuple[dict[str, int], dict[tuple[str, str], _SourceState]]:
@@ -134,6 +150,7 @@ class _Checkpoint:
             return {}, {}
         try:
             with closing(sqlite3.connect(self._path)) as connection:
+                _ = connection.execute("PRAGMA busy_timeout = 30000")
                 version = connection.execute("PRAGMA user_version").fetchone()[0]
                 if version != _CHECKPOINT_SCHEMA:
                     raise sqlite3.DatabaseError(f"checkpoint schema {version}")
@@ -158,7 +175,9 @@ class _Checkpoint:
             return heads, sources
         except (sqlite3.DatabaseError, ValueError, TypeError, KeyError) as error:
             logger.warning("cache usage checkpoint discarded: %s", error)
-            self._path.unlink(missing_ok=True)
+            self._initialized_key = None
+            for suffix in ("", "-wal", "-shm"):
+                self._path.with_name(f"{self._path.name}{suffix}").unlink(missing_ok=True)
             return {}, {}
 
     # 1. 被移除的 Session 整体删除；2. 变化的来源整行替换，重置过的先删旧输出，输出只追加未写入的；
@@ -166,34 +185,37 @@ class _Checkpoint:
     def save(self, heads: Mapping[str, int], sources: Mapping[tuple[str, str], _SourceState],
              removed: Iterable[str], proactive: frozenset[str]) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
-        with closing(sqlite3.connect(self._path)) as connection, connection:
-            _ = connection.executescript(f"""
-                CREATE TABLE IF NOT EXISTS heads (session_id TEXT PRIMARY KEY, head INTEGER NOT NULL);
-                CREATE TABLE IF NOT EXISTS sources (session_id TEXT, source TEXT, after_seq INTEGER NOT NULL,
-                    totals TEXT NOT NULL, recent TEXT NOT NULL, buckets TEXT NOT NULL,
-                    PRIMARY KEY (session_id, source));
-                CREATE TABLE IF NOT EXISTS outputs (session_id TEXT, source TEXT, message_id TEXT,
-                    tokens INTEGER NOT NULL, PRIMARY KEY (session_id, message_id));
-                CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-                PRAGMA user_version = {_CHECKPOINT_SCHEMA};
-            """)
-            _ = connection.execute("INSERT OR REPLACE INTO meta VALUES ('proactive', ?)", (json.dumps(sorted(proactive)),))
-            for session_id in removed:
-                for table in ("heads", "sources", "outputs"):
-                    _ = connection.execute(f"DELETE FROM {table} WHERE session_id = ?", (session_id,))
-            for (session_id, source), state in sources.items():
-                if state.reset:
-                    _ = connection.execute("DELETE FROM outputs WHERE session_id = ? AND source = ?", (session_id, source))
-                buckets: dict[str, object] = {"buckets": {key: item.row() for key, item in state.buckets.items()},
-                           "first": state.first_preview, "summary": state.summary, "compactions": state.compactions}
-                _ = connection.execute("INSERT OR REPLACE INTO sources VALUES (?, ?, ?, ?, ?, ?)", (
-                    session_id, source, state.after_seq, json.dumps(state.totals.row()),
-                    json.dumps([asdict(turn) for turn in state.recent], ensure_ascii=False),
-                    json.dumps(buckets, ensure_ascii=False)))
-                _ = connection.executemany("INSERT OR REPLACE INTO outputs VALUES (?, ?, ?, ?)",
-                                       ((session_id, source, message_id, tokens)
-                                        for message_id, tokens in state.unsaved.items()))
-            _ = connection.executemany("INSERT OR REPLACE INTO heads VALUES (?, ?)", heads.items())
+        needs_init = self._initialized_key is None or self._file_key() != self._initialized_key
+        with closing(sqlite3.connect(self._path)) as connection:
+            _ = connection.execute("PRAGMA busy_timeout = 30000")
+            if needs_init:
+                _ = connection.execute("PRAGMA journal_mode = WAL")
+            _ = connection.execute("PRAGMA synchronous = NORMAL")
+            _ = connection.execute("PRAGMA temp_store = MEMORY")
+            with connection:
+                if needs_init:
+                    for statement in _CHECKPOINT_DDL:
+                        _ = connection.execute(statement)
+                    _ = connection.execute(f"PRAGMA user_version = {_CHECKPOINT_SCHEMA}")
+                _ = connection.execute("INSERT OR REPLACE INTO meta VALUES ('proactive', ?)", (json.dumps(sorted(proactive)),))
+                for session_id in removed:
+                    for table in ("heads", "sources", "outputs"):
+                        _ = connection.execute(f"DELETE FROM {table} WHERE session_id = ?", (session_id,))
+                for (session_id, source), state in sources.items():
+                    if state.reset:
+                        _ = connection.execute("DELETE FROM outputs WHERE session_id = ? AND source = ?", (session_id, source))
+                    buckets: dict[str, object] = {"buckets": {key: item.row() for key, item in state.buckets.items()},
+                               "first": state.first_preview, "summary": state.summary, "compactions": state.compactions}
+                    _ = connection.execute("INSERT OR REPLACE INTO sources VALUES (?, ?, ?, ?, ?, ?)", (
+                        session_id, source, state.after_seq, json.dumps(state.totals.row()),
+                        json.dumps([asdict(turn) for turn in state.recent], ensure_ascii=False),
+                        json.dumps(buckets, ensure_ascii=False)))
+                    _ = connection.executemany("INSERT OR REPLACE INTO outputs VALUES (?, ?, ?, ?)",
+                                           ((session_id, source, message_id, tokens)
+                                            for message_id, tokens in state.unsaved.items()))
+                _ = connection.executemany("INSERT OR REPLACE INTO heads VALUES (?, ?)", heads.items())
+        if needs_init:
+            self._initialized_key = self._file_key()
 
 
 class CacheUsage:

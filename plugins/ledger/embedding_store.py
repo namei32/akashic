@@ -53,6 +53,11 @@ class MessageEmbeddings:
         self._connection = sqlite3.connect(path, check_same_thread=False)
         self._connection.row_factory = sqlite3.Row
         try:
+            _ = self._connection.execute("PRAGMA busy_timeout=30000")
+            _ = self._connection.execute("PRAGMA journal_mode=WAL")
+            _ = self._connection.execute("PRAGMA synchronous=NORMAL")
+            _ = self._connection.execute("PRAGMA cache_size=-16384")
+            _ = self._connection.execute("PRAGMA temp_store=MEMORY")
             with self._connection:
                 self._connection.execute("""CREATE TABLE IF NOT EXISTS message_embeddings (
                     message_id TEXT NOT NULL, content_hash TEXT NOT NULL,

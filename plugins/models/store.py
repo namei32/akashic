@@ -55,8 +55,17 @@ from .composition import CompositionLog
 # 只剩全局默认；旧库里的 fast/agent/vision 行不再读取，保留原样便于回滚。
 MODEL_ROLES = ("default",)
 _LEGACY_OPENAI_DRIVER_IDS = ("openai", "deepseek", "qwen")
+_MODEL_USAGE_FIELDS = frozenset(item.name for item in fields(ModelUsage))
+_MAX_IDLE_READS = 4
 
 logger = logging.getLogger(__name__)
+
+
+class _ModelsConnection(sqlite3.Connection):
+    """带连接级 schema_version 缓存的 SQLite 连接；连接关闭回收时自动释放。"""
+
+    model_calls_schema: tuple[int, frozenset[str]] | None = None
+    base_schema_version: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -260,6 +269,10 @@ class ModelsStore:
         self._host_epoch: int | None = None
         self._write_connection: sqlite3.Connection | None = None
         self._write_lock = threading.Lock()
+        self._read_lock = threading.Lock()
+        self._idle_reads: list[sqlite3.Connection] = []
+        self._read_pool_gen = 0
+        self._initialized_inode: tuple[int, int] | None = None
         # 同进程活 attempt 登记属于账本身份：同一 store 的同 key 调用才合并。
         self.live_runs: dict[object, object] = {}
         self._host_lock_file: object | None = None
@@ -293,6 +306,13 @@ class ModelsStore:
         new_host = self._acquire_host_lock()
         try:
             created = self._create_database_file()
+            current_inode = self._path_inode()
+            if self._initialized_inode is not None and self._initialized_inode != current_inode:
+                self._drain_idle_reads()
+                with self._write_lock:
+                    if self._write_connection is not None:
+                        self._write_connection.close()
+                        self._write_connection = None
             with self._connect() as connection:
                 if connection.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
                     raise RuntimeError("模型账本需要 WAL 日志模式")
@@ -333,6 +353,7 @@ class ModelsStore:
                         "SELECT host_epoch FROM model_registry_meta WHERE singleton = 1"
                     ).fetchone()[0]
                 )
+            self._initialized_inode = self._path_inode()
         except BaseException:
             # 初始化中途失败回滚本次取得的宿主租约份额；其他 store 的合法
             # 持有（同进程收养或别的宿主）不受影响。
@@ -627,24 +648,33 @@ class ModelsStore:
         return result
 
     def read_call_stats(self, call_id: str) -> ModelCallStats:
-        """从同一调用账选取公开字段，不把完整 binding 暴露给客户端。"""
+        """从同一调用账选取公开字段，不把完整 binding 暴露给客户端，也不读取大响应正文。"""
         # 1. 在数据库边界校验持久字段；损坏记录不能误报成“调用不存在”。
-        record = self.read_call(call_id)
-        binding = record["binding"]
+        with self._connect(read_only=True) as connection:
+            _ = require_model_calls_schema(connection)
+            row = connection.execute(
+                "SELECT binding_json, state, first_token_ms, duration_ms, usage_json "
+                "FROM model_calls WHERE id=?",
+                (call_id,),
+            ).fetchone()
+        if row is None:
+            raise KeyError(call_id)
+        binding = json.loads(row["binding_json"])
         model = binding.get("model") if isinstance(binding, Mapping) else None
-        state = record["state"]
+        state = row["state"]
         if not isinstance(model, str) or not model or state not in {"started", "success", "error"}:
             raise ValueError("Model 调用的模型或状态无效")
-        first_token = record["first_token_ms"]
-        duration = record["duration_ms"]
+        first_token = row["first_token_ms"]
+        duration = row["duration_ms"]
         for value in (first_token, duration):
             if value is not None and (
                 type(value) not in (int, float) or not math.isfinite(value) or value < 0
             ):
                 raise ValueError("Model 调用耗时无效")
-        usage = record["usage"]
+        raw_usage = row["usage_json"]
+        usage = None if raw_usage is None else json.loads(raw_usage)
         if usage is not None:
-            if not isinstance(usage, Mapping) or set(usage) != {item.name for item in fields(ModelUsage)}:
+            if not isinstance(usage, Mapping) or set(usage) != _MODEL_USAGE_FIELDS:
                 raise ValueError("Model 调用用量字段无效")
             usage = cast(Mapping[str, Any], usage)
             if usage["coverage"] not in {"exact", "partial", "unavailable"}:
@@ -1168,7 +1198,8 @@ class ModelsStore:
 
         if not self.writable:
             raise PermissionError("model registry is read-only")
-        self.initialize()
+        if self._initialized_inode is None or self._initialized_inode != self._path_inode():
+            self.initialize()
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             current = _revision(connection)
@@ -1243,24 +1274,88 @@ class ModelsStore:
             finally:
                 connection.rollback()
 
+    def _path_inode(self) -> tuple[int, int] | None:
+        try:
+            stat = os.stat(self.path)
+        except OSError:
+            return None
+        return (stat.st_dev, stat.st_ino)
+
+    def _drain_idle_reads(self) -> None:
+        with self._read_lock:
+            self._read_pool_gen += 1
+            idle_reads, self._idle_reads = self._idle_reads, []
+        for connection in idle_reads:
+            connection.close()
+
     @contextmanager
     def _connect(self, *, read_only: bool = False) -> Iterator[sqlite3.Connection]:
-        """读范围独占短连接；同一账本复用一条串行写连接。"""
+        """只读复用池化短连接；同一账本复用一条串行写连接。"""
         if read_only:
-            encoded = quote(self.path.as_posix(), safe="/:")
-            with closing(sqlite3.connect(f"file:{encoded}?mode=ro", uri=True)) as connection:
-                connection.row_factory = sqlite3.Row
+            with self._read_lock:
+                gen = self._read_pool_gen
+                connection = self._idle_reads.pop() if self._idle_reads else None
+            if connection is None:
+                encoded = quote(self.path.as_posix(), safe="/:")
+                connection = sqlite3.connect(
+                    f"file:{encoded}?mode=ro",
+                    uri=True,
+                    check_same_thread=False,
+                    factory=_ModelsConnection,
+                )
+                try:
+                    connection.execute("PRAGMA query_only = ON")
+                    connection.execute("PRAGMA busy_timeout = 30000")
+                    connection.execute("PRAGMA cache_size = -16384")
+                    connection.execute("PRAGMA mmap_size = 134217728")
+                    connection.execute("PRAGMA temp_store = MEMORY")
+                    connection.row_factory = sqlite3.Row
+                except BaseException:
+                    connection.close()
+                    raise
+            broken = False
+            try:
                 yield connection
+            except sqlite3.Error:
+                broken = True
+                raise
+            finally:
+                if not broken:
+                    try:
+                        # 归还前必须结束任何未闭合读事务，避免旧快照钉住 WAL。
+                        connection.rollback()
+                    except BaseException:
+                        broken = True
+                returned = False
+                if not broken:
+                    with self._read_lock:
+                        if gen == self._read_pool_gen and len(self._idle_reads) < _MAX_IDLE_READS:
+                            self._idle_reads.append(connection)
+                            returned = True
+                if not returned:
+                    connection.close()
             return
         with self._write_lock:
             if self._write_connection is None:
-                connection = sqlite3.connect(self.path, check_same_thread=False)
-                connection.execute("PRAGMA foreign_keys = ON")
-                # 与 MessageLog 使用相同的进程崩溃保证；宿主故障边界见 ADR-0099。
-                connection.execute("PRAGMA synchronous = NORMAL")
-                # 小账目更早复用 WAL 空间，避免长期逐提交扩展文件；长读可越过此被动 checkpoint 目标。
-                connection.execute("PRAGMA wal_autocheckpoint = 256")
-                connection.row_factory = sqlite3.Row
+                connection = sqlite3.connect(
+                    self.path,
+                    check_same_thread=False,
+                    factory=_ModelsConnection,
+                )
+                try:
+                    connection.execute("PRAGMA busy_timeout = 30000")
+                    connection.execute("PRAGMA foreign_keys = ON")
+                    # 与 MessageLog 使用相同的进程崩溃保证；宿主故障边界见 ADR-0099。
+                    connection.execute("PRAGMA synchronous = NORMAL")
+                    # 小账目更早复用 WAL 空间，避免长期逐提交扩展文件；长读可越过此被动 checkpoint 目标。
+                    connection.execute("PRAGMA wal_autocheckpoint = 256")
+                    connection.execute("PRAGMA cache_size = -16384")
+                    connection.execute("PRAGMA mmap_size = 134217728")
+                    connection.execute("PRAGMA temp_store = MEMORY")
+                    connection.row_factory = sqlite3.Row
+                except BaseException:
+                    connection.close()
+                    raise
                 self._write_connection = connection
             try:
                 yield self._write_connection
@@ -1306,9 +1401,11 @@ class ModelsStore:
         return self._host_lock_file is not None
 
     def close(self) -> None:
-        """关闭写连接并释放宿主锁；在途事务先完成。"""
+        """关闭读写连接并释放宿主锁；在途事务先完成。"""
+        self._initialized_inode = None
         if self.composition is not None:
             self.composition.close()
+        self._drain_idle_reads()
         with self._write_lock:
             if self._write_connection is not None:
                 self._write_connection.close()
@@ -1451,6 +1548,11 @@ def _columns(connection: sqlite3.Connection, table: str) -> set[str]:
 
 
 def _require_base_schema(connection: sqlite3.Connection) -> None:
+    version: int | None = None
+    if isinstance(connection, _ModelsConnection):
+        version = int(connection.execute("PRAGMA schema_version").fetchone()[0])
+        if connection.base_schema_version == version:
+            return
     required = {
         "model_registry_meta",
         "model_connections",
@@ -1467,6 +1569,8 @@ def _require_base_schema(connection: sqlite3.Connection) -> None:
     missing = sorted(required - found)
     if missing:
         raise RuntimeError(f"model registry schema is incomplete: {', '.join(missing)}")
+    if isinstance(connection, _ModelsConnection) and version is not None:
+        connection.base_schema_version = version
 
 
 def _missing_schema_additions(connection: sqlite3.Connection) -> tuple[str, ...]:
@@ -2174,19 +2278,25 @@ MODEL_CALLS_SCHEMA = """CREATE TABLE model_calls (
 )"""
 
 
+_schema_cache_lock = threading.Lock()
 _schema_check_cache: dict[tuple[int, int, int], frozenset[str]] = {}
 
 
 def require_model_calls_schema(connection: sqlite3.Connection) -> frozenset[str]:
     """缺列、类型不符、主键异构或多出未知列都必须在 provider I/O 前明确失败。
 
-    校验结果按实际数据库实例缓存：文件身份取 (st_dev, st_ino) 而非路径——
-    同路径换成另一个同 schema_version 的数据库会命中新 inode 重新校验；
-    schema_version 在任何连接修改 schema 时递增。内存库不跨连接缓存。
+    校验结果先按连接自身的 schema_version 缓存，再按文件 (st_dev, st_ino, schema_version)
+    缓存：连接级命中避免逐次 PRAGMA database_list 与 os.stat；同路径换成另一个同
+    schema_version 的数据库仍会命中新 inode 重新校验；schema_version 在任何连接修改
+    schema 时递增。内存库不跨连接缓存。
     """
+    version = int(connection.execute("PRAGMA schema_version").fetchone()[0])
+    if isinstance(connection, _ModelsConnection):
+        conn_cached = connection.model_calls_schema
+        if conn_cached is not None and conn_cached[0] == version:
+            return conn_cached[1]
     database_list = connection.execute("PRAGMA database_list").fetchall()
     file = next((str(item[2]) for item in database_list if item[1] == "main"), "")
-    version = int(connection.execute("PRAGMA schema_version").fetchone()[0])
     key: tuple[int, int, int] | None = None
     if file:
         try:
@@ -2195,8 +2305,11 @@ def require_model_calls_schema(connection: sqlite3.Connection) -> frozenset[str]
         except OSError:
             key = None
     if key is not None:
-        cached = _schema_check_cache.get(key)
+        with _schema_cache_lock:
+            cached = _schema_check_cache.get(key)
         if cached is not None:
+            if isinstance(connection, _ModelsConnection):
+                connection.model_calls_schema = (version, cached)
             return cached
     info = {
         str(item[1]): item
@@ -2222,9 +2335,12 @@ def require_model_calls_schema(connection: sqlite3.Connection) -> frozenset[str]
         raise RuntimeError(f"model_calls 存在未知列 {sorted(unknown)}，schema 不被本实现接受")
     columns = frozenset(info)
     if key is not None:
-        if len(_schema_check_cache) >= 64:
-            _schema_check_cache.pop(next(iter(_schema_check_cache)))
-        _schema_check_cache[key] = columns
+        with _schema_cache_lock:
+            if len(_schema_check_cache) >= 64:
+                _schema_check_cache.pop(next(iter(_schema_check_cache)))
+            _schema_check_cache[key] = columns
+    if isinstance(connection, _ModelsConnection):
+        connection.model_calls_schema = (version, columns)
     return columns
 
 

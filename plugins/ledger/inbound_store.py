@@ -208,6 +208,9 @@ class InboundHandoffStore:
         self._conn = sqlite3.connect(str(path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         try:
+            _ = self._conn.execute("PRAGMA busy_timeout=30000")
+            _ = self._conn.execute("PRAGMA synchronous=NORMAL")
+            _ = self._conn.execute("PRAGMA temp_store=MEMORY")
             with self._conn:
                 _ = self._conn.execute("BEGIN IMMEDIATE")
                 init_inbound_handoffs(self._conn)
