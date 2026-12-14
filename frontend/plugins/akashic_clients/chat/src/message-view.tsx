@@ -135,8 +135,8 @@ export function ReplyActivityView({ activity, committed, onError, onStop, proces
   if (activity.preview && activity.preview !== lastPreview) setLastPreview(activity.preview);
   const preview = activity.preview ?? (activity.active ? lastPreview : null);
   const draft = preview && !committed.has(preview.message_id) ? preview : null;
+  const flow = useStableFlow(timelineFlow(processMessages, undefined, toolResults, activity.active));
   if (preview && !draft && !processMessages.length) return null;
-  const flow = timelineFlow(processMessages, undefined, toolResults, activity.active);
   const text = draft?.text ?? "";
   // 重试中的整次尝试都显示一行进度；退避等待仍由状态卡负责。
   const attemptLine = activity.active && draft?.attempt && !draft.retry_status
@@ -325,10 +325,68 @@ type FlowItem =
   | { kind: "compaction"; key: string; origin: TimelineMessage; index: number; part: TimelinePart; value: CompactionBoundaryValue }
   | { kind: "part"; key: string; origin: TimelineMessage; index: number; part: TimelinePart };
 
-/** 组内全部成员按 part 顺序展开成独立流项：思考、工具、中途正文、末条正文各归原位。 */
+const EMPTY_FLOW: FlowItem[] = [];
+
+function useStableFlow(next: FlowItem[]): FlowItem[] {
+  const ref = useRef<FlowItem[]>(EMPTY_FLOW);
+  if (next.length === ref.current.length && next.every((item, index) => item === ref.current[index])) return ref.current;
+  ref.current = next;
+  return next;
+}
+
+const sameTimelineList = (a?: readonly TimelineMessage[], b?: readonly TimelineMessage[]) =>
+  a === b || (a !== undefined && b !== undefined && a.length === b.length && a.every((item, i) => item === b[i]));
+
+function sameRowToolResults(
+  message: TimelineMessage,
+  processMessages: readonly TimelineMessage[] | undefined,
+  leadingProcess: readonly TimelineMessage[] | undefined,
+  previous: ReadonlyMap<string, TimelineMessage>,
+  next: ReadonlyMap<string, TimelineMessage>,
+): boolean {
+  if (previous === next) return true;
+  const check = (origins: readonly TimelineMessage[]) => origins.every((origin) => origin.body.kind !== "output"
+    || origin.body.parts.every((part, i) => ("display" in part) || part.kind !== "tool_call"
+      || previous.get(`${origin.id}:${i}`) === next.get(`${origin.id}:${i}`)));
+  return check(processMessages ?? [message]) && (!leadingProcess || check(leadingProcess));
+}
+
+function sameRowLookups(message: TimelineMessage, previous: (id: string) => TimelineMessage | undefined, next: (id: string) => TimelineMessage | undefined): boolean {
+  if (previous === next) return true;
+  const body = message.body;
+  if (body.kind === "tool_result") return previous(body.call_ref.message_id) === next(body.call_ref.message_id);
+  return body.kind === "control" || body.parts.every((part) => ("display" in part) || part.kind !== "reply_ref" || previous(part.value) === next(part.value));
+}
+
+type OriginFlowCache = { isFinal: boolean; active: boolean; calls: [string, TimelineMessage | undefined][]; items: FlowItem[] };
+const originFlowCache = new WeakMap<TimelineMessage, OriginFlowCache[]>();
+
+function cachedOriginFlow(
+  origin: TimelineMessage, isFinal: boolean, toolResults: ReadonlyMap<string, TimelineMessage>, active: boolean,
+  build: (calls: [string, TimelineMessage | undefined][]) => FlowItem[],
+): FlowItem[] {
+  const entries = originFlowCache.get(origin);
+  const hit = entries?.find((e) => e.isFinal === isFinal && e.calls.every(([k, r]) => {
+    const cur = toolResults.get(k);
+    return cur === r && (cur !== undefined || e.active === active);
+  }));
+  if (hit) return hit.items;
+  const calls: [string, TimelineMessage | undefined][] = [];
+  const items = build(calls);
+  const next: OriginFlowCache = { isFinal, active, calls, items };
+  if (!entries) originFlowCache.set(origin, [next]);
+  else {
+    const slot = entries.findIndex((e) => e.isFinal === isFinal && e.active === active);
+    if (slot >= 0) entries[slot] = next;
+    else entries.push(next);
+  }
+  return items;
+}
+
+/** 组内全部成员按 part 顺序展开成独立流项：思考、工具、中途正文、末条正文各归原位；按消息缓存以保 ToolBlock/FlowItem 引用稳定。 */
 function timelineFlow(messages: TimelineMessage[], finalId: string | undefined, toolResults: ReadonlyMap<string, TimelineMessage>, active = false): FlowItem[] {
-  return messages.flatMap((origin) => origin.body.kind !== "output" ? [] :
-    origin.body.parts.map((part, index) => ({ part, index }))
+  return messages.flatMap((origin) => origin.body.kind !== "output" ? EMPTY_FLOW : cachedOriginFlow(origin, origin.id === finalId, toolResults, active, (calls) =>
+    origin.body.kind !== "output" ? EMPTY_FLOW : origin.body.parts.map((part, index) => ({ part, index }))
     // 上下文提示发生在生成之前，排在思考之前；思考再排在正文之前。
     .sort((left, right) => flowRank(right.part) - flowRank(left.part))
     .flatMap(({ part, index }): FlowItem[] => {
@@ -348,6 +406,7 @@ function timelineFlow(messages: TimelineMessage[], finalId: string | undefined, 
       }
       if (part.kind === "tool_call") {
         const result = toolResults.get(key);
+        calls.push([key, result]);
         const outcome = result?.body.kind === "tool_result" ? result.body.outcome : null;
         return [{ kind: "tool", key, origin, index, part, block: {
           kind: "tool", callId: key, name: part.name, owner: part.owner, icon: readToolIcon(part.icon),
@@ -367,7 +426,7 @@ function timelineFlow(messages: TimelineMessage[], finalId: string | undefined, 
         return [{ kind: "narration", key, origin, index, part, text: part.value }];
       }
       return [];
-    }));
+    })));
 }
 
 // 只有图片观察进调用卡片；文件附件仍作为回复插图展示，不在卡片里重复。
@@ -558,7 +617,7 @@ interface FlowPartViewProps {
   canLoadReferences: boolean;
 }
 
-function FlowItemView({ item, onCopyToolDetail, partView }: {
+const FlowItemView = memo(function FlowItemView({ item, onCopyToolDetail, partView }: {
   item: FlowItem;
   onCopyToolDetail?: (text: string) => void;
   partView?: FlowPartViewProps;
@@ -581,7 +640,8 @@ function FlowItemView({ item, onCopyToolDetail, partView }: {
       {content}
     </div>
   );
-}
+}, (prev, next) => prev.item === next.item && prev.onCopyToolDetail === next.onCopyToolDetail
+  && (next.item.kind !== "part" && next.item.kind !== "narration" ? true : prev.partView === next.partView));
 
 /** 过程按「步骤」折叠，思考也算一步：思考/shell/思考/read/思考/write 只留最后三步，
     前三个（含思考）收进一行可展开的计数。运行中的工具不参与折叠，保持逐行可见——
@@ -736,7 +796,7 @@ function TimelineProcess({ flow, draftThinking = "", draftThinkingActive = false
   const slotIndex = flow.findIndex((item) => item.kind === "thinking" || item.kind === "tool");
   const slotKey = (slotIndex >= 0 ? flow[slotIndex] : flow[0])?.key ?? null;
   const { version } = usePluginUiCatalogVersion();
-  const batched = groupTaskBatches(flow, version);
+  const batched = useMemo(() => groupTaskBatches(flow, version), [flow, version]);
   const grouped = groupTools ? groupProcessSteps(batched, (item) => {
     // 思考也能收：它和工具一样是过程里的一步，展开后照样逐行恢复。
     if (item.kind === "thinking") return { foldable: true };
@@ -910,7 +970,7 @@ function InlineReplyProcess({ messages, toolResults, beforeReasoning }: {
 }) {
   const [open, setOpen] = useState(false);
   const [mounted, setMounted] = useState(false);
-  const flow = timelineFlow(messages, undefined, toolResults).filter(item => item.kind === "tool" || item.kind === "thinking");
+  const flow = useStableFlow(timelineFlow(messages, undefined, toolResults).filter(item => item.kind === "tool" || item.kind === "thinking"));
   const running = flow.filter(item => item.kind === "tool" && item.block.status === "input-available");
   const settled = flow.filter(item => !running.includes(item));
   const count = settled.filter(item => item.kind === "tool").length;
@@ -933,7 +993,7 @@ function InlineReplyProcess({ messages, toolResults, beforeReasoning }: {
 }
 
 /** 保留消息引用与 part 位置，复用原聊天的过程和正文组件。 */
-export function TimelineMessageView({ message, lookupMessage, toolResults, onNavigate, onError, beforeReasoning, afterBody, renderAttachment, hideBody = false, processMessages = [message], hideProcess = false, inlineReply = false, leadingProcess, canLoadReferences = false, turnStartedAt, turnOpen = false }: {
+export const TimelineMessageView = memo(function TimelineMessageView({ message, lookupMessage, toolResults, onNavigate, onError, beforeReasoning, afterBody, renderAttachment, hideBody = false, processMessages, hideProcess = false, inlineReply = false, leadingProcess, canLoadReferences = false, turnStartedAt, turnOpen = false }: {
   message: TimelineMessage;
   /** 本轮用户输入的时间；摘要行据此给出整轮用时。 */
   turnStartedAt?: string;
@@ -955,7 +1015,11 @@ export function TimelineMessageView({ message, lookupMessage, toolResults, onNav
 }) {
   usePluginUiCatalogVersion();
   const body = message.body;
-  if (isCompactionBoundaryMessage(message)) {
+  const compactionBoundary = isCompactionBoundaryMessage(message);
+  // 未结束轮次仍可有正文；是否最终完成不改变文字的展示类别。
+  const flow = useStableFlow(compactionBoundary || hideProcess || inlineReply
+    ? EMPTY_FLOW : timelineFlow(processMessages ?? [message], turnOpen ? "" : message.id, toolResults));
+  if (compactionBoundary) {
     return <div className="message-row compaction-row">
       {body.kind === "output" ? body.parts.map((part, index) => (
         !("display" in part) && part.kind === "compaction.boundary"
@@ -964,8 +1028,6 @@ export function TimelineMessageView({ message, lookupMessage, toolResults, onNav
       )) : null}
     </div>;
   }
-  // 未结束轮次仍可有正文；是否最终完成不改变文字的展示类别。
-  const flow = hideProcess || inlineReply ? [] : timelineFlow(processMessages, turnOpen ? "" : message.id, toolResults);
   const hasFlow = body.kind === "output" && flow.length > 0;
   const leadingContent = hideProcess || hasFlow || inlineReply ? null : beforeReasoning?.(message);
   const referencedArtifacts = new Set(body.kind === "control" ? [] : body.parts.flatMap((part) =>
@@ -1048,7 +1110,16 @@ export function TimelineMessageView({ message, lookupMessage, toolResults, onNav
       {input ? null : attachmentList}
     </div>}
   </div>;
-}
+}, (prev, next) => prev.message === next.message && prev.turnStartedAt === next.turnStartedAt
+  && prev.turnOpen === next.turnOpen && prev.hideBody === next.hideBody && prev.hideProcess === next.hideProcess
+  && prev.inlineReply === next.inlineReply && prev.canLoadReferences === next.canLoadReferences
+  && prev.onNavigate === next.onNavigate && prev.onError === next.onError
+  && prev.beforeReasoning === next.beforeReasoning && prev.afterBody === next.afterBody
+  && prev.renderAttachment === next.renderAttachment
+  && sameTimelineList(prev.processMessages, next.processMessages)
+  && sameTimelineList(prev.leadingProcess, next.leadingProcess)
+  && sameRowToolResults(next.message, next.processMessages, next.leadingProcess, prev.toolResults, next.toolResults)
+  && sameRowLookups(next.message, prev.lookupMessage, next.lookupMessage));
 
 function timelineAttachmentItem(ref: TimelineAttachment): SentAttachmentItem {
   return { id: ref.artifact_id, name: ref.filename ?? "附件", mediaType: ref.media_type ?? undefined,

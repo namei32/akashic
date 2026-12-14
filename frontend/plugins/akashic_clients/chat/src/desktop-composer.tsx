@@ -72,6 +72,8 @@ export const DesktopComposer = memo(function DesktopComposer({
 }) {
   // 标签页文本草稿是展示状态，既不上传，也不创建 Message。
   const drafts = useRef(new Map<string, string>());
+  const dirtyDraftsRef = useRef(new Set<string>());
+  const draftTimerRef = useRef(0);
   const [draftVersion, setDraftVersion] = useState(0);
   const [draftStorageError, setDraftStorageError] = useState(false);
   let input = drafts.current.get(draftKey);
@@ -80,19 +82,37 @@ export const DesktopComposer = memo(function DesktopComposer({
     catch (error) { if (!(error instanceof DOMException)) throw error; input = ""; }
     drafts.current.set(draftKey, input);
   }
-  const setDraft = useCallback((key: string, text: string) => {
-    drafts.current.set(key, text);
+  const flushDrafts = useCallback(() => {
+    if (draftTimerRef.current) { window.clearTimeout(draftTimerRef.current); draftTimerRef.current = 0; }
+    if (dirtyDraftsRef.current.size === 0) return;
     try {
-      if (text) sessionStorage.setItem(`akashic.chat.draft:${key}`, text);
-      else sessionStorage.removeItem(`akashic.chat.draft:${key}`);
+      for (const key of dirtyDraftsRef.current) {
+        const text = drafts.current.get(key) ?? "";
+        if (text) sessionStorage.setItem(`akashic.chat.draft:${key}`, text);
+        else sessionStorage.removeItem(`akashic.chat.draft:${key}`);
+      }
     } catch (error) {
       if (!(error instanceof DOMException)) throw error;
       setDraftStorageError(true);
-    }
-    setDraftVersion((version) => version + 1);
+    } finally { dirtyDraftsRef.current.clear(); }
   }, []);
+  useEffect(() => {
+    const onHide = () => { if (document.visibilityState === "hidden") flushDrafts(); };
+    window.addEventListener("pagehide", flushDrafts);
+    document.addEventListener("visibilitychange", onHide);
+    return () => { window.removeEventListener("pagehide", flushDrafts); document.removeEventListener("visibilitychange", onHide); flushDrafts(); };
+  }, [flushDrafts]);
+  const setDraft = useCallback((key: string, text: string) => {
+    drafts.current.set(key, text);
+    dirtyDraftsRef.current.add(key);
+    if (draftTimerRef.current) window.clearTimeout(draftTimerRef.current);
+    draftTimerRef.current = window.setTimeout(flushDrafts, 300);
+    setDraftVersion((version) => version + 1);
+  }, [flushDrafts]);
   const setInput = useCallback((text: string) => setDraft(draftKey, text), [draftKey, setDraft]);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const textareaWidthRef = useRef(0);
+  const textareaCharBoundRef = useRef(20);
   // 输入卡根节点：会话引用拖到这里就算投放。挂在整个卡片上比只挂输入框更好点中。
   const cardRef = useRef<HTMLFormElement | null>(null);
   useEffect(() => {
@@ -105,19 +125,26 @@ export const DesktopComposer = memo(function DesktopComposer({
     setExpanded((wasExpanded) => nextComposerExpanded(
       wasExpanded,
       text,
-      // 只在紧凑态读取一次溢出；展开后的宽度变化不能反向改写布局状态。
-      () => textarea ? textarea.scrollHeight > textarea.clientHeight : false,
+      // 短单行输入按宽度上界不可能折行，跳过 scrollHeight 强制布局读；临近行宽或首次未量宽时再精测。
+      () => {
+        if (!textarea) return false;
+        const width = textareaWidthRef.current;
+        if (width > 0 && text.length * textareaCharBoundRef.current < width - 16) return false;
+        return textarea.scrollHeight > textarea.clientHeight;
+      },
     ));
   }, []);
   // 输入框变窄（打开侧边面板、模型名变长、窗口缩小）时，已有草稿的单行可能放不下，按新宽度重判一次。
   useEffect(() => {
     const textarea = textareaRef.current;
     if (!textarea) return;
-    let width = textarea.clientWidth;
-    const observer = new ResizeObserver(() => {
-      if (textarea.clientWidth === width) return;
-      width = textarea.clientWidth;
-      syncExpanded(textarea, textarea.value);
+    const observer = new ResizeObserver((entries) => {
+      const nextWidth = entries[0]?.contentBoxSize?.[0]?.inlineSize ?? textarea.clientWidth;
+      if (nextWidth === textareaWidthRef.current) return;
+      const hadWidth = textareaWidthRef.current > 0;
+      textareaWidthRef.current = nextWidth;
+      textareaCharBoundRef.current = Math.max(16, (parseFloat(getComputedStyle(textarea).fontSize) || 16) * 1.25);
+      if (hadWidth || textarea.value) syncExpanded(textarea, textarea.value);
     });
     observer.observe(textarea);
     return () => observer.disconnect();

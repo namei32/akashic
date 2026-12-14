@@ -495,6 +495,10 @@ function renderLaunch(panel, tools, onTool) {
 function connectSplitter(root, splitter, sizing) {
   let dragStartX = 0;
   let dragStartWidth = 0;
+  let dragRtl = false;
+  let pendingX = 0;
+  let hasPendingMove = false;
+  let moveFrame = 0;
   let holding = false;
   let freeFrom = null;
   let stillWidth = 0;
@@ -507,44 +511,49 @@ function connectSplitter(root, splitter, sizing) {
   };
   const stop = (event) => {
     if (!root.classList.contains("is-resizing")) return;
+    if (moveFrame) { window.cancelAnimationFrame(moveFrame); moveFrame = 0; }
+    if (hasPendingMove) { hasPendingMove = false; applyMove(pendingX); }
     root.classList.remove("is-resizing");
     clearSnap();
-    if (splitter.hasPointerCapture(event.pointerId)) splitter.releasePointerCapture(event.pointerId);
+    sizing.clearDirect();
+    if (event?.pointerId !== undefined && splitter.hasPointerCapture(event.pointerId)) splitter.releasePointerCapture(event.pointerId);
     const finalW = sizing.width();
-    sizing.set(finalW, true);
-    if (Math.round(finalW) !== Math.round(dragStartWidth)) sizing.recordSample(finalW);
+    const moved = Math.round(finalW) !== Math.round(dragStartWidth);
+    sizing.set(finalW, moved);
+    if (moved) sizing.recordSample(finalW);
   };
   splitter.addEventListener("pointerdown", (event) => {
     if (event.button !== 0) return;
     event.preventDefault();
     clearSnap();
+    dragRtl = getComputedStyle(root).direction === "rtl";
+    sizing.refreshBounds();
     dragStartX = event.clientX;
     dragStartWidth = sizing.width();
     stillWidth = dragStartWidth;
+    hasPendingMove = false;
     root.classList.add("is-resizing");
     splitter.setPointerCapture(event.pointerId);
   });
-  splitter.addEventListener("pointermove", (event) => {
-    if (!root.classList.contains("is-resizing")) return;
-    const rtl = getComputedStyle(root).direction === "rtl";
-    const unclamped = dragStartWidth + (dragStartX - event.clientX) * (rtl ? -1 : 1);
+  const applyMove = (clientX) => {
+    const unclamped = dragStartWidth + (dragStartX - clientX) * (dragRtl ? -1 : 1);
     const raw = Math.min(sizing.maximum(), Math.max(MIN_PANEL_WIDTH, unclamped));
     const snapTarget = sizing.snapPoint();
     // 解锁后从磁吸点按手的位移 1:1 跟随；位移取未钳制值，两端仍拖得到边界。
     if (freeFrom !== null && snapTarget !== null) {
-      sizing.set(snapTarget + (unclamped - freeFrom));
+      sizing.setDirect(snapTarget + (unclamped - freeFrom));
       return;
     }
     const wasHolding = holding;
     holding = snapTarget !== null && Math.abs(raw - snapTarget) <= SNAP_TUNING.snap;
     if (!holding) {
       if (dwellTimer) { window.clearTimeout(dwellTimer); dwellTimer = 0; }
-      splitter.removeAttribute("data-snapped");
-      sizing.set(raw);
+      if (wasHolding) splitter.removeAttribute("data-snapped");
+      sizing.setDirect(raw);
       return;
     }
     if (!wasHolding) splitter.setAttribute("data-snapped", "");
-    sizing.set(snapTarget);
+    sizing.setDirect(snapTarget);
     if (!wasHolding || Math.abs(raw - stillWidth) > SNAP_TUNING.snap / 6) {
       stillWidth = raw;
       if (dwellTimer) window.clearTimeout(dwellTimer);
@@ -556,12 +565,27 @@ function connectSplitter(root, splitter, sizing) {
         splitter.removeAttribute("data-snapped");
       }, SNAP_TUNING.dwellMs);
     }
+  };
+  splitter.addEventListener("pointermove", (event) => {
+    if (!root.classList.contains("is-resizing")) return;
+    pendingX = event.clientX;
+    hasPendingMove = true;
+    if (!moveFrame) {
+      moveFrame = window.requestAnimationFrame(() => {
+        moveFrame = 0;
+        if (!root.classList.contains("is-resizing") || !hasPendingMove) return;
+        hasPendingMove = false;
+        applyMove(pendingX);
+      });
+    }
   });
   splitter.addEventListener("pointerup", stop);
   splitter.addEventListener("pointercancel", stop);
+  splitter.addEventListener("lostpointercapture", stop);
   splitter.addEventListener("dblclick", () => { clearSnap(); sizing.reset(); });
   splitter.addEventListener("keydown", (event) => {
     const rtl = getComputedStyle(root).direction === "rtl";
+    sizing.refreshBounds();
     let next = sizing.width();
     if (event.key === "Home") next = MIN_PANEL_WIDTH;
     else if (event.key === "End") next = sizing.maximum();
@@ -616,12 +640,25 @@ function createSizing(root, splitter) {
   // 磁吸点只随样本变：拖动每帧都要问，KDE 全量重算放在初始化和记样本时。
   let favourite = favouriteWidth(samples);
   const state = { width: saved ?? 0, preferred: saved ?? 0, useDefault: saved === null };
-  const maximum = () => Math.max(MIN_PANEL_WIDTH, root.clientWidth - MIN_CHAT_WIDTH);
+  let cachedMax = 0;
+  const refreshBounds = () => (cachedMax = Math.max(MIN_PANEL_WIDTH, root.clientWidth - MIN_CHAT_WIDTH));
+  const maximum = () => (cachedMax > 0 ? cachedMax : refreshBounds());
+  const clearDirect = () => { if (root.style.gridTemplateColumns) root.style.gridTemplateColumns = ""; };
+  // 拖拽期两阶段写入（design.md §3.10）：直写容器列宽，避免每帧改写继承自定义属性重算对话与工具整棵子树。
+  const setDirect = (value) => {
+    const next = Math.min(maximum(), Math.max(MIN_PANEL_WIDTH, value));
+    if (Math.abs(next - state.width) < 0.5) return;
+    state.width = next;
+    root.style.gridTemplateColumns = `minmax(26rem, 1fr) 1px minmax(22.5rem, ${state.width}px)`;
+    splitter.setAttribute("aria-valuenow", String(Math.round(state.width)));
+  };
   const set = (value, persist = false) => {
-    state.width = Math.min(maximum(), Math.max(MIN_PANEL_WIDTH, value));
+    clearDirect();
+    const max = refreshBounds();
+    state.width = Math.min(max, Math.max(MIN_PANEL_WIDTH, value));
     root.style.setProperty("--conversation-tools-width", `${state.width}px`);
     splitter.setAttribute("aria-valuemin", String(MIN_PANEL_WIDTH));
-    splitter.setAttribute("aria-valuemax", String(Math.round(maximum())));
+    splitter.setAttribute("aria-valuemax", String(Math.round(max)));
     splitter.setAttribute("aria-valuenow", String(Math.round(state.width)));
     if (!persist) return;
     state.useDefault = false;
@@ -634,13 +671,17 @@ function createSizing(root, splitter) {
     saveSamples(samples);
   };
   const snapPoint = () => (favourite ? Math.min(maximum(), Math.max(MIN_PANEL_WIDTH, favourite.width)) : null);
-  const fit = () => set(state.useDefault ? root.clientWidth * DEFAULT_WIDTH_RATIO : state.preferred);
+  const fit = () => {
+    refreshBounds();
+    if (!root.classList.contains("is-resizing")) set(state.useDefault ? root.clientWidth * DEFAULT_WIDTH_RATIO : state.preferred);
+  };
   const reset = () => {
+    clearDirect();
     state.useDefault = true;
     clearWidth();
     fit();
   };
-  return { width: () => state.width, maximum, set, fit, reset, recordSample, snapPoint };
+  return { width: () => state.width, maximum, refreshBounds, setDirect, clearDirect, set, fit, reset, recordSample, snapPoint };
 }
 
 // 标签挂载与父视图的生命周期，按标签记录（工具 + 实例）计。每个记录只 render 一次：先占位再 render，

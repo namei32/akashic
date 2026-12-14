@@ -105,7 +105,8 @@ export function ReadingInlineCode(props: NodeComponentProps<{ type: "inline_code
 /** markstream 给链接写死英文 aria-label（"Link: 地址"），它会顶替链接文字成为读屏名：摘掉后读屏念的是正文里的链接文字。 */
 export function ReadingLink(props: NodeComponentProps<LinkData>) {
   const ref = useRef<HTMLSpanElement>(null);
-  // 必要 effect：属性写在 markstream 内部组件上，只能提交后摘；React 只在值变化时重写属性，每次提交后摘一次即可。
+  const { href, title, text, raw, loading } = props.node;
+  // 必要 effect：属性写在 markstream 内部组件上，只能提交后摘；仅在链接属性或内容变化时同步，避免每次渲染查 DOM。
   useLayoutEffect(() => {
     const link = ref.current?.querySelector<HTMLAnchorElement>("a.link-node");
     if (!link) return;
@@ -113,7 +114,7 @@ export function ReadingLink(props: NodeComponentProps<LinkData>) {
     const named = Boolean(link.textContent?.trim()) || [...link.querySelectorAll("img")].some((image) => image.alt.trim());
     if (named) link.removeAttribute("aria-label");
     else link.setAttribute("aria-label", link.getAttribute("href") ?? "链接");
-  });
+  }, [href, title, text, raw, loading]);
   // 自定义预览挂在 body，越过聊天样式作用域后无法隐藏；使用链接原生 title，不另建浮层。
   return <InsideLink.Provider value={true}><span ref={ref} onClickCapture={(event) => {
     if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;

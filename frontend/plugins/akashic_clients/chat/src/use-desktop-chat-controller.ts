@@ -52,6 +52,7 @@ interface SessionTail {
 }
 
 const SESSION_TAIL_CACHE_LIMIT = 24;
+const SESSION_TAIL_MAX_ITEMS = 50;
 
 // 本机快照放进尾页缓存但不算新鲜：激活会话时先显示，再照常读最新尾页替换。
 function seedTailCache(): Map<string, SessionTail> {
@@ -355,11 +356,17 @@ export function useDesktopChatController() {
     if (nextStatus) { statusLiveRef.current = nextStatus; setStatus(nextStatus); }
   }, []);
 
-  // LRU 写回；capacity 足够覆盖最近几个会话，超出后淘汰最久未命中项。
+  // LRU 写回；capacity 足够覆盖最近几个会话，单会话只留最近 50 条，重进翻过历史的会话不一次挂数百条。
   const cacheSessionTail = useCallback((sessionId: string, tail: SessionTail) => {
+    const entry = tail.items.length > SESSION_TAIL_MAX_ITEMS
+      ? (() => {
+          const items = tail.items.slice(-SESSION_TAIL_MAX_ITEMS);
+          return { ...tail, items, beforeSeq: items[0].seq, hasMore: true };
+        })()
+      : tail;
     const cache = tailCacheRef.current;
     cache.delete(sessionId);
-    cache.set(sessionId, tail);
+    cache.set(sessionId, entry);
     while (cache.size > SESSION_TAIL_CACHE_LIMIT) {
       const oldest = cache.keys().next().value;
       if (oldest === undefined) break;
