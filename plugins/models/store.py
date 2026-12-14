@@ -68,6 +68,30 @@ class _ModelsConnection(sqlite3.Connection):
     base_schema_version: int | None = None
 
 
+def _binding_sql(columns: frozenset[str], schema: str = "") -> tuple[str, str]:
+    if "binding_hash" not in columns:
+        return "mc.binding_json", ""
+    table = f"{schema}.model_call_bindings" if schema else "model_call_bindings"
+    return "COALESCE(NULLIF(mc.binding_json, ''), b.binding_json)", f"LEFT JOIN {table} b ON b.binding_hash = mc.binding_hash"
+
+
+def _provider_metadata_sql(columns: frozenset[str]) -> str:
+    if "provider_metadata_extracted" in columns and "provider_metadata_json" in columns:
+        if "response_json" not in columns:
+            return "mc.provider_metadata_json"
+        return "CASE WHEN mc.provider_metadata_extracted = 1 THEN mc.provider_metadata_json ELSE json_extract(mc.response_json, '$.provider_metadata') END"
+    return "json_extract(mc.response_json,'$.provider_metadata')" if "response_json" in columns else "NULL"
+
+
+def _store_call_binding(
+    connection: sqlite3.Connection, columns: frozenset[str], binding: str, binding_hash: str,
+) -> tuple[str, str, tuple[object, ...]]:
+    if "binding_hash" not in columns:
+        return binding, "", ()
+    _ = connection.execute("INSERT OR IGNORE INTO model_call_bindings (binding_hash, binding_json) VALUES (?, ?)", (binding_hash, binding))
+    return "", ",binding_hash", (binding_hash,)
+
+
 @dataclass(frozen=True, slots=True)
 class StoredConnection:
     connection_id: str
@@ -177,9 +201,12 @@ class ModelCallReader:
         with self._connect() as connection:
             def read(call_id: str) -> Mapping[str, Any]:
                 """逐条读取并解码，结算变化在下一次查询可见。"""
-                require_model_calls_schema(connection)
+                columns = require_model_calls_schema(connection)
+                binding_expr, binding_join = _binding_sql(columns)
                 row = connection.execute(
-                    "SELECT * FROM model_calls WHERE id=?", (call_id,)
+                    f"SELECT mc.*, {binding_expr} AS _resolved_binding_json "
+                    f"FROM model_calls mc {binding_join} WHERE mc.id=?",
+                    (call_id,),
                 ).fetchone()
                 if row is None:
                     raise KeyError(call_id)
@@ -200,20 +227,18 @@ class ModelCallReader:
             known = previous if revision == previous_revision else {}
             records = {identity: known[identity] for identity in call_ids if identity in known}
             missing = tuple(identity for identity in call_ids if identity not in records)
-            # 旧账本没有响应正文，无法提供尚未保存的协议扩展。
-            response_metadata = (
-                "json_extract(response_json,'$.provider_metadata')"
-                if "response_json" in columns else "NULL"
-            )
-            estimate_column = "estimated_input_tokens" if "estimated_input_tokens" in columns else "NULL"
+            # 新行/已迁移行直接读独立列，避免触碰 response_json 溢出页。
+            binding_expr, binding_join = _binding_sql(columns)
+            response_metadata = _provider_metadata_sql(columns)
+            estimate_column = "mc.estimated_input_tokens" if "estimated_input_tokens" in columns else "NULL"
             rows = connection.execute(
-                "SELECT id,state,json_extract(binding_json,'$.binding_id') AS binding_id, "
-                "json_extract(binding_json,'$.driver_id') AS driver_id, "
-                "json_extract(binding_json,'$.connection_id') AS connection_id, "
-                "json_extract(binding_json,'$.model') AS model, "
+                f"SELECT mc.id,mc.state,json_extract({binding_expr},'$.binding_id') AS binding_id, "
+                f"json_extract({binding_expr},'$.driver_id') AS driver_id, "
+                f"json_extract({binding_expr},'$.connection_id') AS connection_id, "
+                f"json_extract({binding_expr},'$.model') AS model, "
                 f"{response_metadata} AS provider_metadata, {estimate_column} AS estimated_input_tokens, "
-                "json_extract(usage_json,'$.input_tokens') AS input_tokens "
-                "FROM model_calls WHERE id IN (SELECT value FROM json_each(?))",
+                "json_extract(mc.usage_json,'$.input_tokens') AS input_tokens "
+                f"FROM model_calls mc {binding_join} WHERE mc.id IN (SELECT value FROM json_each(?))",
                 (json.dumps(missing),),
             ).fetchall() if missing else ()
         for row in rows:
@@ -259,13 +284,17 @@ class ModelsStore:
     """Own the ordinary models plugin's durable registry and write protocol."""
 
     def __init__(self, path: Path, backup_dir: Path, writable: bool = True,
-                 composition: CompositionLog | None = None) -> None:
+                 composition: CompositionLog | None = None,
+                 calls_path: Path | None = None) -> None:
         self.path = path
         self.backup_dir = backup_dir
         self.writable = writable
         # 上下文构成另存一个文件，归 models 插件数据目录；没有时不统计构成。
         self.composition = composition
-        self.read_call = ModelCallReader(lambda: self._connect(read_only=True), self._replay_connection)
+        self._calls_path = path if calls_path is None else calls_path
+        self._split_calls = self._calls_path != self.path
+        self._calls = self if not self._split_calls else ModelsStore(self._calls_path, backup_dir, writable=writable)
+        self.read_call = ModelCallReader(lambda: self._calls._connect(read_only=True), self._calls._replay_connection)
         self._host_epoch: int | None = None
         self._write_connection: sqlite3.Connection | None = None
         self._write_lock = threading.Lock()
@@ -276,8 +305,8 @@ class ModelsStore:
         # 同进程活 attempt 登记属于账本身份：同一 store 的同 key 调用才合并。
         self.live_runs: dict[object, object] = {}
         self._host_lock_file: object | None = None
-        # descriptor 冻结且整个绑定周期不变；binding JSON 只随 descriptor 变化。
-        self._binding_cache: dict[BoundModelDescriptor, str] = {}
+        # descriptor 冻结且整个绑定周期不变；(binding JSON, sha256) 只随 descriptor 变化。
+        self._binding_cache: dict[BoundModelDescriptor, tuple[str, str]] = {}
         # 快照只随 meta 行变化：领域写入递增 revision，宿主接管的升级递增 host_epoch。
         self._snapshot_cache: tuple[tuple[object, ...], StoredSnapshot] | None = None
 
@@ -313,11 +342,13 @@ class ModelsStore:
                     if self._write_connection is not None:
                         self._write_connection.close()
                         self._write_connection = None
+                if self._split_calls:
+                    self._calls.close()
             with self._connect() as connection:
                 if connection.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
                     raise RuntimeError("模型账本需要 WAL 日志模式")
                 if created:
-                    connection.executescript(_SCHEMA)
+                    connection.executescript(_REGISTRY_SCHEMA if self._split_calls else _SCHEMA)
                     connection.execute(
                         "INSERT INTO model_registry_meta(singleton, revision) VALUES (1, 0)"
                     )
@@ -325,7 +356,7 @@ class ModelsStore:
                 else:
                     connection.execute("BEGIN IMMEDIATE")
                     _require_base_schema(connection)
-                    additions = _missing_schema_additions(connection)
+                    additions = _missing_schema_additions(connection, include_calls=not self._split_calls)
                     legacy_driver_ids = _legacy_openai_driver_ids(connection)
                     if additions or legacy_driver_ids:
                         self._backup_locked(connection, "upgrade-schema")
@@ -353,6 +384,8 @@ class ModelsStore:
                         "SELECT host_epoch FROM model_registry_meta WHERE singleton = 1"
                     ).fetchone()[0]
                 )
+            if self._split_calls:
+                self._initialize_calls_db()
             self._initialized_inode = self._path_inode()
         except BaseException:
             # 初始化中途失败回滚本次取得的宿主租约份额；其他 store 的合法
@@ -465,10 +498,13 @@ class ModelsStore:
         """按稳定请求身份读取全部真实 attempt；started 记录仍需结算证据。"""
         if not isinstance(request_key, str) or not request_key:
             raise ValueError("模型请求 key 不能为空")
-        with self._connect(read_only=True) as connection:
-            require_attempt_schema(connection)
+        with self._calls._connect(read_only=True) as connection:
+            columns = require_attempt_schema(connection)
+            binding_expr, binding_join = _binding_sql(columns)
             rows = connection.execute(
-                "SELECT * FROM model_calls WHERE request_key=? ORDER BY attempt, id",
+                f"SELECT mc.*, {binding_expr} AS _resolved_binding_json "
+                f"FROM model_calls mc {binding_join} "
+                "WHERE mc.request_key=? ORDER BY mc.attempt, mc.id",
                 (request_key,),
             ).fetchall()
         return tuple(_decode_call(row) for row in rows)
@@ -485,26 +521,31 @@ class ModelsStore:
         """在同一事务内核对 keyed 准入并记账，过时的读取不能再次发送。"""
         if not self.writable:
             raise RuntimeError("只读 Model store 不能开始外部调用")
-        binding = self._binding_cache.get(descriptor)
-        if binding is None:
+        cached_binding = self._binding_cache.get(descriptor)
+        if cached_binding is None:
             binding = _strict_json(asdict(descriptor), "model binding")
-            self._binding_cache[descriptor] = binding
+            cached_binding = (binding, hashlib.sha256(binding.encode("utf-8")).hexdigest())
+            self._binding_cache[descriptor] = cached_binding
+        binding, binding_hash = cached_binding
         call_id = uuid.uuid4().hex
-        with self._connect() as connection, connection:
+        with self._calls._connect() as connection, connection:
             # 1. 读取与追加共用写事务；线程等待期间其他 Root 可能已结算。
             connection.execute("BEGIN IMMEDIATE")
             if request_key is None:
-                require_model_calls_schema(connection)
+                columns = require_model_calls_schema(connection)
+                stored_binding, extra_col, extra_val = _store_call_binding(connection, columns, binding, binding_hash)
                 _ = connection.execute(
-                    "INSERT INTO model_calls (id,binding_json,request_digest,state) VALUES (?,?,?,'started')",
-                    (call_id, binding, digest),
+                    f"INSERT INTO model_calls (id,binding_json,request_digest,state{extra_col}) "
+                    f"VALUES (?,?,?,'started'{',?' if extra_val else ''})",
+                    (call_id, stored_binding, digest, *extra_val),
                 )
                 return call_id
-            require_attempt_schema(connection)
+            columns = require_attempt_schema(connection)
+            binding_expr, binding_join = _binding_sql(columns)
             rows = connection.execute(
-                "SELECT request_digest, attempt, binding_json, state, next_attempt_at "
-                "FROM model_calls WHERE request_key=? "
-                "ORDER BY attempt, id",
+                f"SELECT mc.request_digest, mc.attempt, {binding_expr} AS binding_json, "
+                f"mc.state, mc.next_attempt_at FROM model_calls mc {binding_join} "
+                "WHERE mc.request_key=? ORDER BY mc.attempt, mc.id",
                 (request_key,),
             ).fetchall()
             if rows and any(row["request_digest"] != digest for row in rows):
@@ -523,11 +564,11 @@ class ModelsStore:
                     raise ModelUnavailableError("同一请求仍在耐久退避，请稍后显式重试").exception()
             # 2. 只有此次提交仍获准，才创建一次真实外部调用的记录。
             attempt = max((row["attempt"] for row in rows), default=-1) + 1
+            stored_binding, extra_col, extra_val = _store_call_binding(connection, columns, binding, binding_hash)
             _ = connection.execute(
-                "INSERT INTO model_calls "
-                "(id,binding_json,request_digest,state,request_key,attempt,owner_id) "
-                "VALUES (?,?,?,'started',?,?,?)",
-                (call_id, binding, digest, request_key, attempt, owner_id),
+                f"INSERT INTO model_calls (id,binding_json,request_digest,state,request_key,attempt,owner_id{extra_col}) "
+                f"VALUES (?,?,?,'started',?,?,?{',?' if extra_val else ''})",
+                (call_id, stored_binding, digest, request_key, attempt, owner_id, *extra_val),
             )
         return call_id
 
@@ -548,12 +589,17 @@ class ModelsStore:
         body = None if response is None else _strict_json(
             _response_payload(response), "model response"
         )
-        columns = self._attempt_columns()
+        columns = self._calls._attempt_columns()
         has_response = "response_json" in columns
         has_next = "next_attempt_at" in columns
         has_partial = "partial_response" in columns
         has_evidence = "send_evidence" in columns
         has_estimate = "estimated_input_tokens" in columns
+        has_pm = "provider_metadata_json" in columns and "provider_metadata_extracted" in columns
+        pm_json = (
+            None if response is None or response.provider_metadata is None
+            else _strict_json(response.provider_metadata, "provider metadata")
+        )
         update = (
             "UPDATE model_calls SET state=?,usage_json=?,failure=?,"
             "finished_at=CURRENT_TIMESTAMP,duration_ms=?,"
@@ -563,6 +609,7 @@ class ModelsStore:
             + (",partial_response=?" if has_partial else "")
             + (",send_evidence=?" if has_evidence else "")
             + (",estimated_input_tokens=?" if has_estimate else "")
+            + (",provider_metadata_json=?,provider_metadata_extracted=1" if has_pm else "")
             + " WHERE id=? AND state='started'"
         )
         extras = (
@@ -574,11 +621,12 @@ class ModelsStore:
             )
             + ([send_evidence] if has_evidence else [])
             + ([estimated_input_tokens] if has_estimate else [])
+            + ([pm_json] if has_pm else [])
         )
         values = (state, encoded, failure, duration_ms, first_token_ms, *extras, call_id)
         commit_error: Exception | None = None
         try:
-            with self._connect() as connection, connection:
+            with self._calls._connect() as connection, connection:
                 cursor = connection.execute(update, values)
                 if cursor.rowcount == 1:
                     return
@@ -626,14 +674,15 @@ class ModelsStore:
         """批量读取调用用量与绑定的模型；未成功结算的调用 usage 为 None，未知身份不出现在结果中。"""
         result: dict[str, CallUsage] = {}
         unique = list(dict.fromkeys(call_ids))
-        with self._connect(read_only=True) as connection:
-            _ = require_model_calls_schema(connection)
+        with self._calls._connect(read_only=True) as connection:
+            columns = require_model_calls_schema(connection)
+            binding_expr, binding_join = _binding_sql(columns)
             for start in range(0, len(unique), 500):
                 chunk = unique[start:start + 500]
                 rows = connection.execute(
-                    "SELECT id, state, usage_json, json_extract(binding_json, '$.model') AS model, "
-                    "json_extract(binding_json, '$.capabilities.context_window') AS context_window "
-                    f"FROM model_calls WHERE id IN ({','.join('?' * len(chunk))})",
+                    f"SELECT mc.id, mc.state, mc.usage_json, json_extract({binding_expr}, '$.model') AS model, "
+                    f"json_extract({binding_expr}, '$.capabilities.context_window') AS context_window "
+                    f"FROM model_calls mc {binding_join} WHERE mc.id IN ({','.join('?' * len(chunk))})",
                     chunk,
                 ).fetchall()
                 for row in rows:
@@ -650,11 +699,12 @@ class ModelsStore:
     def read_call_stats(self, call_id: str) -> ModelCallStats:
         """从同一调用账选取公开字段，不把完整 binding 暴露给客户端，也不读取大响应正文。"""
         # 1. 在数据库边界校验持久字段；损坏记录不能误报成“调用不存在”。
-        with self._connect(read_only=True) as connection:
-            _ = require_model_calls_schema(connection)
+        with self._calls._connect(read_only=True) as connection:
+            columns = require_model_calls_schema(connection)
+            binding_expr, binding_join = _binding_sql(columns)
             row = connection.execute(
-                "SELECT binding_json, state, first_token_ms, duration_ms, usage_json "
-                "FROM model_calls WHERE id=?",
+                f"SELECT {binding_expr} AS binding_json, mc.state, mc.first_token_ms, "
+                f"mc.duration_ms, mc.usage_json FROM model_calls mc {binding_join} WHERE mc.id=?",
                 (call_id,),
             ).fetchone()
         if row is None:
@@ -1187,6 +1237,11 @@ class ModelsStore:
             raise RuntimeError(
                 f"model registry foreign key check failed: {foreign_keys}"
             )
+        if self._split_calls and self._calls_path.is_file():
+            with self._calls._connect(read_only=True) as connection:
+                result = connection.execute("PRAGMA integrity_check").fetchone()
+                if result is None or str(result[0]) != "ok":
+                    raise RuntimeError(f"model calls integrity check failed: {result}")
 
     def _domain_write(
         self,
@@ -1235,9 +1290,12 @@ class ModelsStore:
             # Python's sqlite backup waits on a source connection that already
             # owns BEGIN IMMEDIATE. A second reader sees the same committed
             # pre-write image while the first connection keeps the CAS lock.
-            with closing(sqlite3.connect(self.path)) as source:
-                with closing(sqlite3.connect(target)) as destination:
-                    source.backup(destination)
+            if self._split_calls:
+                self._backup_registry_tables(target)
+            else:
+                with closing(sqlite3.connect(self.path)) as source:
+                    with closing(sqlite3.connect(target)) as destination:
+                        source.backup(destination)
             os.chmod(target, 0o600)
             with closing(sqlite3.connect(target)) as backup:
                 result = backup.execute("PRAGMA integrity_check").fetchone()
@@ -1245,9 +1303,98 @@ class ModelsStore:
                     raise RuntimeError(
                         f"model registry backup failed integrity check: {target}"
                     )
+                if self._split_calls and backup.execute("PRAGMA foreign_key_check").fetchall():
+                    raise RuntimeError(
+                        f"model registry backup failed foreign key check: {target}"
+                    )
         except BaseException:
             target.unlink(missing_ok=True)
             raise
+
+    def _backup_registry_tables(self, target: Path) -> None:
+        """分库模式下仅备份 5 张注册表，跳过可能残留在主库中的旧 model_calls。"""
+        with closing(sqlite3.connect(target)) as dst:
+            dst.execute("PRAGMA busy_timeout = 30000")
+            dst.execute("PRAGMA foreign_keys = OFF")
+            dst.execute("ATTACH DATABASE ? AS src", (str(self.path),))
+            try:
+                ddls = dict(dst.execute("SELECT name, sql FROM src.sqlite_master WHERE type='table' AND sql IS NOT NULL").fetchall())
+                for table in _REGISTRY_TABLES:
+                    if table not in ddls:
+                        raise RuntimeError(f"model registry backup missing table: {table}")
+                    dst.execute(str(ddls[table]))
+                    dst.execute(f'INSERT INTO main."{table}" SELECT * FROM src."{table}"')
+                for (index_sql,) in dst.execute(
+                    f"SELECT sql FROM src.sqlite_master WHERE type='index' AND sql IS NOT NULL AND tbl_name IN ({','.join('?' for _ in _REGISTRY_TABLES)})",
+                    _REGISTRY_TABLES,
+                ).fetchall():
+                    dst.execute(str(index_sql))
+                dst.commit()
+            finally:
+                dst.rollback()
+                dst.execute("DETACH DATABASE src")
+
+    def _initialize_calls_db(self) -> None:
+        self._calls_path.parent.mkdir(parents=True, exist_ok=True)
+        calls_created = self._calls._create_database_file()
+        with self._calls._connect() as connection:
+            if connection.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
+                raise RuntimeError("模型调用账本需要 WAL 日志模式")
+            if calls_created or not _columns(connection, "model_calls"):
+                connection.executescript(_CALLS_SCHEMA)
+            else:
+                connection.execute("BEGIN IMMEDIATE")
+                for stmt in _missing_calls_additions(connection, _columns(connection, "model_calls")):
+                    connection.execute(stmt)
+                connection.execute(_MODEL_CALLS_META_SCHEMA)
+                _ = require_model_calls_schema(connection)
+            connection.commit()
+            if connection.execute("SELECT 1 FROM model_calls_meta WHERE key = 'migrated_from_registry'").fetchone() is None:
+                self._migrate_legacy_calls(connection)
+
+    def _migrate_legacy_calls(self, connection: sqlite3.Connection) -> None:
+        """一次性从旧 model-registry.sqlite3 原子迁移 model_calls；保留旧表便于回滚。"""
+        memo: dict[str, str] = {}
+        def sha256_text(text: object) -> str:
+            if not isinstance(text, str) or not text:
+                raise ValueError("legacy model_calls binding_json 缺失或损坏")
+            if text not in memo:
+                memo[text] = hashlib.sha256(text.encode("utf-8")).hexdigest()
+            return memo[text]
+
+        connection.create_function("ak_sha256", 1, sha256_text)
+        connection.execute("ATTACH DATABASE ? AS src", (str(self.path),))
+        try:
+            source_cols = {str(row[1]) for row in connection.execute("PRAGMA src.table_info(model_calls)")}
+            source_count = int(connection.execute("SELECT COUNT(*) FROM src.model_calls").fetchone()[0]) if source_cols else 0
+            connection.execute("BEGIN IMMEDIATE")
+            if source_count > 0:
+                skip = {"binding_json", "binding_hash", "provider_metadata_json", "provider_metadata_extracted"}
+                direct_cols = sorted(c for c in source_cols - skip if c in _MODEL_CALLS_BASE_COLUMNS or c in _MODEL_CALLS_ADDITIVE_TYPES)
+                src_binding, src_join = _binding_sql(frozenset(source_cols), schema="src")
+                pm_expr = _provider_metadata_sql(frozenset(source_cols))
+                target_cols = (*direct_cols, "binding_json", "binding_hash", "provider_metadata_json", "provider_metadata_extracted")
+                connection.execute(
+                    "INSERT OR IGNORE INTO main.model_call_bindings(binding_hash, binding_json) "
+                    f"SELECT DISTINCT ak_sha256(b), b FROM (SELECT {src_binding} AS b FROM src.model_calls mc {src_join})"
+                )
+                connection.execute(
+                    f"INSERT OR IGNORE INTO main.model_calls ({','.join(target_cols)}) "
+                    f"SELECT {', '.join('mc.' + c for c in direct_cols)}, '', ak_sha256({src_binding}), {pm_expr}, 1 "
+                    f"FROM src.model_calls mc {src_join}"
+                )
+                dest_count = int(connection.execute("SELECT COUNT(*) FROM main.model_calls").fetchone()[0])
+                check = connection.execute("PRAGMA main.integrity_check").fetchone()
+                if dest_count < source_count or check is None or str(check[0]) != "ok":
+                    raise RuntimeError(f"model_calls 迁移校验失败: source={source_count}, dest={dest_count}, check={check}")
+            connection.execute(
+                "INSERT OR REPLACE INTO main.model_calls_meta(key, value) VALUES ('migrated_from_registry', ?)",
+                (str(source_count),),
+            )
+            connection.commit()
+        finally:
+            connection.rollback()
+            connection.execute("DETACH DATABASE src")
 
     @contextmanager
     def _replay_connection(self) -> Iterator[tuple[sqlite3.Connection, object]]:
@@ -1405,6 +1552,8 @@ class ModelsStore:
         self._initialized_inode = None
         if self.composition is not None:
             self.composition.close()
+        if self._split_calls:
+            self._calls.close()
         self._drain_idle_reads()
         with self._write_lock:
             if self._write_connection is not None:
@@ -1573,7 +1722,16 @@ def _require_base_schema(connection: sqlite3.Connection) -> None:
         connection.base_schema_version = version
 
 
-def _missing_schema_additions(connection: sqlite3.Connection) -> tuple[str, ...]:
+def _missing_calls_additions(connection: sqlite3.Connection, call_columns: set[str]) -> list[str]:
+    statements = [f"ALTER TABLE model_calls ADD COLUMN {n} {_MODEL_CALLS_ADDITIVE_TYPES[n]}" for n in _MODEL_CALLS_ADDITIVE_TYPES if n not in call_columns]
+    if connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='model_call_bindings'").fetchone() is None:
+        statements.append(_MODEL_CALL_BINDINGS_SCHEMA)
+    if not any(row[1] == "model_calls_request_key" for row in connection.execute("PRAGMA index_list(model_calls)")):
+        statements.append(_MODEL_CALLS_REQUEST_INDEX)
+    return statements
+
+
+def _missing_schema_additions(connection: sqlite3.Connection, *, include_calls: bool = True) -> tuple[str, ...]:
     """仅增加缺少的列和请求查询索引，既有调用事实保持不变。"""
     statements: list[str] = []
     if "driver_config_json" not in _columns(connection, "model_connections"):
@@ -1603,15 +1761,10 @@ def _missing_schema_additions(connection: sqlite3.Connection) -> tuple[str, ...]
         statements.append(
             "ALTER TABLE model_registry_meta ADD COLUMN host_epoch INTEGER NOT NULL DEFAULT 0"
         )
-    call_columns = _columns(connection, "model_calls")
-    if call_columns:
-        statements.extend(
-            f"ALTER TABLE model_calls ADD COLUMN {name} {_MODEL_CALLS_ADDITIVE_TYPES[name]}"
-            for name in _MODEL_CALLS_ADDITIVE_TYPES
-            if name not in call_columns
-        )
-        if not any(row[1] == "model_calls_request_key" for row in connection.execute("PRAGMA index_list(model_calls)")):
-            statements.append(_MODEL_CALLS_REQUEST_INDEX)
+    if include_calls:
+        call_columns = _columns(connection, "model_calls")
+        if call_columns:
+            statements.extend(_missing_calls_additions(connection, call_columns))
     return tuple(statements)
 
 
@@ -2114,7 +2267,12 @@ def _response_payload(response: LLMResponse) -> dict[str, Any]:
 
 def _decode_call(row: sqlite3.Row) -> Mapping[str, Any]:
     record = dict(row)
-    record["binding"] = json.loads(record.pop("binding_json"))
+    binding_text = record.pop("binding_json") or record.pop("_resolved_binding_json", None)
+    for key in ("binding_hash", "provider_metadata_json", "provider_metadata_extracted", "_resolved_binding_json"):
+        record.pop(key, None)
+    if not isinstance(binding_text, str) or not binding_text:
+        raise RuntimeError("model_calls binding 记录缺失")
+    record["binding"] = json.loads(binding_text)
     usage = record.pop("usage_json")
     record["usage"] = None if usage is None else json.loads(usage)
     response = record.pop("response_json", None)
@@ -2254,8 +2412,12 @@ _MODEL_CALLS_ADDITIVE_TYPES = {
     "partial_response": "INTEGER",
     "send_evidence": "TEXT",
     "estimated_input_tokens": "INTEGER",
+    "binding_hash": "TEXT",
+    "provider_metadata_json": "TEXT",
+    "provider_metadata_extracted": "INTEGER",
 }
 
+# 将大列 response_json 放最后，使热路径读取前序小列时不遍历溢出页链。
 MODEL_CALLS_SCHEMA = """CREATE TABLE model_calls (
     id TEXT PRIMARY KEY NOT NULL,
     binding_json TEXT NOT NULL,
@@ -2270,12 +2432,19 @@ MODEL_CALLS_SCHEMA = """CREATE TABLE model_calls (
     request_key TEXT,
     attempt INTEGER,
     owner_id TEXT,
-    response_json TEXT,
     next_attempt_at REAL,
     partial_response INTEGER,
     send_evidence TEXT,
-    estimated_input_tokens INTEGER
+    estimated_input_tokens INTEGER,
+    binding_hash TEXT,
+    provider_metadata_json TEXT,
+    provider_metadata_extracted INTEGER,
+    response_json TEXT
 )"""
+
+_MODEL_CALL_BINDINGS_SCHEMA = "CREATE TABLE IF NOT EXISTS model_call_bindings (binding_hash TEXT PRIMARY KEY NOT NULL, binding_json TEXT NOT NULL)"
+_MODEL_CALLS_META_SCHEMA = "CREATE TABLE IF NOT EXISTS model_calls_meta (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL)"
+_REGISTRY_TABLES = ("model_registry_meta", "model_connections", "model_definitions", "embedding_models", "model_role_bindings")
 
 
 _schema_cache_lock = threading.Lock()
@@ -2333,6 +2502,10 @@ def require_model_calls_schema(connection: sqlite3.Connection) -> frozenset[str]
     unknown = set(info) - set(_MODEL_CALLS_BASE_COLUMNS) - optional_columns
     if unknown:
         raise RuntimeError(f"model_calls 存在未知列 {sorted(unknown)}，schema 不被本实现接受")
+    if "binding_hash" in info and connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='model_call_bindings'"
+    ).fetchone() is None:
+        raise RuntimeError("model_call_bindings 缺失，请先运行对应迁移")
     columns = frozenset(info)
     if key is not None:
         with _schema_cache_lock:
@@ -2344,19 +2517,21 @@ def require_model_calls_schema(connection: sqlite3.Connection) -> frozenset[str]
     return columns
 
 
-def require_attempt_schema(connection: sqlite3.Connection) -> None:
+def require_attempt_schema(connection: sqlite3.Connection) -> frozenset[str]:
     """request key 记账需要扩展列；旧库先由 additive 迁移接纳。"""
     columns = require_model_calls_schema(connection)
     if not set(_MODEL_CALLS_ATTEMPT_COLUMNS) <= columns:
         raise RuntimeError("model_calls 缺少 attempt 记账列，请先运行对应 yoyo 迁移")
+    return columns
 
 
 _MODEL_CALLS_REQUEST_INDEX = (
     "CREATE INDEX model_calls_request_key ON model_calls(request_key, attempt, id)"
 )
 
+_CALLS_SCHEMA = ";\n".join((MODEL_CALLS_SCHEMA, _MODEL_CALLS_REQUEST_INDEX, _MODEL_CALL_BINDINGS_SCHEMA, _MODEL_CALLS_META_SCHEMA)) + ";\n"
 
-_SCHEMA = MODEL_CALLS_SCHEMA + ";\n" + _MODEL_CALLS_REQUEST_INDEX + ";\n" + """
+_REGISTRY_SCHEMA = """
 CREATE TABLE model_registry_meta (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
     revision INTEGER NOT NULL CHECK (revision >= 0),
@@ -2424,6 +2599,8 @@ CREATE TABLE model_role_bindings (
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 """
+
+_SCHEMA = MODEL_CALLS_SCHEMA + ";\n" + _MODEL_CALLS_REQUEST_INDEX + ";\n" + _MODEL_CALL_BINDINGS_SCHEMA + ";\n" + _REGISTRY_SCHEMA
 
 
 def _remove_model(connection: sqlite3.Connection, model_id: str, fallback_model_id: str | None) -> bool:
