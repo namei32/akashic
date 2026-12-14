@@ -31,6 +31,8 @@ from .services import (
     InvalidPage,
     MessageCatalogPort as MessageCatalog,
     MessageDisplayReader,
+    MessagePagePort,
+    MessageReaderPort,
     PluginUiPluginUnavailable,
     PluginUiProvider,
     PluginUiQueryOverloaded,
@@ -79,6 +81,7 @@ class WebUiProvider(Protocol):
 # bootstrap 载荷按目录身份缓存(plugins/ui/plugin.py);同一载荷的 gzip 结果也缓存。
 # plugin-ui 模块同样按内容哈希(sha256 参数即内容指纹)缓存压缩结果。
 # 容量覆盖当前目录的模块数量加 bootstrap,内容更新后旧条目随即被淘汰。
+_GZIP_CACHE_LIMIT = 128
 _gzip_cache: dict[str, bytes] = {}
 
 
@@ -87,7 +90,7 @@ def _gzip_cached(payload_sha256: str, payload: bytes) -> bytes:
     if body is None:
         body = gzip.compress(payload, compresslevel=6, mtime=0)
         _gzip_cache[payload_sha256] = body
-        while len(_gzip_cache) > 24:
+        while len(_gzip_cache) > _GZIP_CACHE_LIMIT:
             del _gzip_cache[next(iter(_gzip_cache))]
     return body
 
@@ -535,6 +538,40 @@ def create_chat_app(
         ) as error:
             raise _plugin_ui_http_error(error) from error
 
+    @app.get("/api/chat/sessions/{session_key:path}/messages/{message_id}")
+    async def get_message(
+        session_key: str,
+        message_id: str,
+    ) -> dict[str, object]:
+        """按消息 ID 点查单条完整展示行（不截断工具结果），严格限定在指定会话内。"""
+        async with open_message_catalog() as catalog:
+            try:
+                reader = catalog.reader(session_key)
+
+                def _load_single(current: MessageReaderPort) -> MessagePagePort | None:
+                    found = current.get(message_id)
+                    if found is None or found.session_id != session_key:
+                        return None
+                    return current.read_page(
+                        after_seq=found.seq - 1,
+                        through_seq=found.seq,
+                        limit=1,
+                    )
+
+                page = await reader.read_async(_load_single)
+            except KeyError as error:
+                raise HTTPException(status_code=404, detail="会话不存在") from error
+            except InvalidPage as error:
+                raise HTTPException(status_code=422, detail=str(error)) from error
+            if page is None or len(page.messages) != 1 or page.messages[0].message_id != message_id:
+                raise HTTPException(status_code=404, detail="消息不存在")
+            rows = await read_message_rows(
+                cast(Any, page),
+                display_only=True,
+                reader=channel.message_display,
+            )
+        return {"version": 2, "item": rows[0]}
+
     @app.get("/api/chat/sessions/{session_key:path}/messages")
     async def list_messages(
         session_key: str,
@@ -542,6 +579,7 @@ def create_chat_app(
         before_seq: int | None = Query(default=None, ge=0),
         through_seq: int | None = Query(default=None, ge=-1),
         after_seq: int | None = Query(default=None, ge=-1),
+        compact_tool_results: bool = Query(default=False),
     ) -> dict[str, object]:
         # after_seq 往新的方向读（查找跳到较早位置后向下补齐）；不带时照旧从尾部往前翻。
         if after_seq is not None and before_seq is not None:
@@ -552,7 +590,12 @@ def create_chat_app(
                 if after_seq is not None:
                     newer = await reader.read_async(lambda current: current.read_page(
                         after_seq=after_seq, through_seq=through_seq, limit=page_size))
-                    rows = await read_message_rows(cast(Any, newer), display_only=True, reader=channel.message_display)
+                    rows = await read_message_rows(
+                        cast(Any, newer),
+                        display_only=True,
+                        reader=channel.message_display,
+                        compact_tool_results=compact_tool_results,
+                    )
                     return {"version": 2, "items": rows, "through_seq": newer.through_seq,
                             "has_more": newer.has_more, "after_seq": after_seq}
                 page = await reader.read_tail_async(
@@ -561,6 +604,7 @@ def create_chat_app(
                     cast(Any, page),
                     display_only=True,
                     reader=channel.message_display,
+                    compact_tool_results=compact_tool_results,
                 )
                 # 软删会话仍物理存在：如实返回消息并标记 deleted，供前端只读展示。
                 deleted = await reader.deleted_async()

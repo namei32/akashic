@@ -850,6 +850,10 @@ class WebChatChannel:
             after_seq = payload.get("after_seq")
             if type(after_seq) is not int or after_seq < -1:
                 raise ValueError("after_seq 必须是大于等于 -1 的整数")
+            raw_delta = payload.get("delta", False)
+            if raw_delta is not None and not isinstance(raw_delta, bool):
+                raise ValueError("delta 必须是布尔值")
+            supports_delta = bool(raw_delta)
             async with self._open_message_catalog() as messages:
                 head = await messages.reader(session_id).head_async()
             if after_seq > head:
@@ -874,16 +878,34 @@ class WebChatChannel:
         if self._stopping:
             await self._remove_connection_attempt(session_id, websocket)
             return ""
-        task = tasks.create_task(self._follow(websocket, session_id, after_seq))
+        task = tasks.create_task(self._follow(websocket, session_id, after_seq, supports_delta=supports_delta))
         self._followers[websocket] = (session_id, task)
         return session_id
 
-    async def _follow(self, websocket: WebSocket, session_id: str, after_seq: int) -> None:
+    async def _follow(
+        self,
+        websocket: WebSocket,
+        session_id: str,
+        after_seq: int,
+        *,
+        supports_delta: bool = False,
+    ) -> None:
         """日志与回复状态独立订阅，失败交回连接 owner，断线共同排空。"""
         async def send(kind: str, frames: AsyncGenerator[dict[str, object], None]) -> None:
             async with aclosing(frames):
                 async for frame in frames:
                     await websocket.send_json({"type": kind, **frame})
+
+        async def send_reply_status(frames: AsyncGenerator[dict[str, object], None]) -> None:
+            previous: dict[str, object] | None = None
+            async with aclosing(frames):
+                async for frame in frames:
+                    delta = None if previous is None else _reply_status_delta(previous, frame)
+                    if delta is not None:
+                        await websocket.send_json(delta)
+                    else:
+                        await websocket.send_json({"type": "reply.status", **frame})
+                    previous = frame
 
         async def send_messages() -> None:
             # Resolve the reader before the long follow.  The display
@@ -905,6 +927,8 @@ class WebChatChannel:
             if self._reply_status is None:
                 await websocket.send_json({"type": "reply.status", "version": 2,
                     "session_id": session_id, "snapshot_id": None, "available": False, "items": []})
+            elif supports_delta:
+                _ = tasks.create_task(send_reply_status(self._reply_status(session_id)))
             else:
                 _ = tasks.create_task(send("reply.status", self._reply_status(session_id)))
 
@@ -1276,6 +1300,104 @@ class WebChatChannel:
 
     def _chat_id(self, session_key: str) -> str:
         return session_key[len(self.name) + 1:]
+
+
+_DELTA_PREVIEW_FIELDS = frozenset({"text", "thinking", "first_token_ms", "output_deltas", "decode_ms"})
+
+
+def _reply_status_delta(
+    previous: Mapping[str, object],
+    current: Mapping[str, object],
+) -> dict[str, object] | None:
+    """仅当回复结构不变且所有草稿正文/思考均为严格追加时，产出紧凑增量帧。"""
+    if (
+        previous.get("version") != 2
+        or current.get("version") != 2
+        or previous.get("available") is not True
+        or current.get("available") is not True
+        or previous.keys() != current.keys()
+    ):
+        return None
+    for key in current:
+        if key != "items" and previous.get(key) != current.get(key):
+            return None
+    prev_items = previous.get("items")
+    curr_items = current.get("items")
+    if (
+        not isinstance(prev_items, (list, tuple))
+        or not isinstance(curr_items, (list, tuple))
+        or not curr_items
+        or len(prev_items) != len(curr_items)
+    ):
+        return None
+    deltas: list[dict[str, object]] = []
+    for raw_old, raw_new in zip(
+        cast(list[object] | tuple[object, ...], prev_items),
+        cast(list[object] | tuple[object, ...], curr_items),
+    ):
+        if not isinstance(raw_old, Mapping) or not isinstance(raw_new, Mapping):
+            return None
+        old_item = cast(Mapping[str, object], raw_old)
+        new_item = cast(Mapping[str, object], raw_new)
+        if old_item.keys() != new_item.keys() or "handle" not in new_item:
+            return None
+        for key in new_item:
+            if key != "preview" and old_item.get(key) != new_item.get(key):
+                return None
+        raw_old_preview = old_item.get("preview")
+        raw_new_preview = new_item.get("preview")
+        if raw_old_preview is None and raw_new_preview is None:
+            continue
+        if not isinstance(raw_old_preview, Mapping) or not isinstance(raw_new_preview, Mapping):
+            return None
+        old_preview = cast(Mapping[str, object], raw_old_preview)
+        new_preview = cast(Mapping[str, object], raw_new_preview)
+        if old_preview.keys() != new_preview.keys() or "message_id" not in new_preview:
+            return None
+        for key in new_preview:
+            if key not in _DELTA_PREVIEW_FIELDS and old_preview.get(key) != new_preview.get(key):
+                return None
+        old_text = old_preview.get("text")
+        new_text = new_preview.get("text")
+        old_thinking = old_preview.get("thinking")
+        new_thinking = new_preview.get("thinking")
+        if (
+            not isinstance(old_text, str)
+            or not isinstance(new_text, str)
+            or not isinstance(old_thinking, str)
+            or not isinstance(new_thinking, str)
+            or not new_text.startswith(old_text)
+            or not new_thinking.startswith(old_thinking)
+        ):
+            return None
+        text_delta = new_text[len(old_text):]
+        thinking_delta = new_thinking[len(old_thinking):]
+        if (
+            text_delta
+            or thinking_delta
+            or old_preview.get("first_token_ms") != new_preview.get("first_token_ms")
+            or old_preview.get("output_deltas") != new_preview.get("output_deltas")
+            or old_preview.get("decode_ms") != new_preview.get("decode_ms")
+        ):
+            deltas.append({
+                "handle": new_item["handle"],
+                "message_id": new_preview["message_id"],
+                "text_delta": text_delta,
+                "thinking_delta": thinking_delta,
+                "first_token_ms": new_preview.get("first_token_ms"),
+                "output_deltas": new_preview.get("output_deltas", 0),
+                "decode_ms": new_preview.get("decode_ms"),
+            })
+    if not deltas:
+        return None
+    return {
+        "type": "reply.status.delta",
+        "version": 2,
+        "session_id": current["session_id"],
+        "snapshot_id": current.get("snapshot_id"),
+        "deltas": deltas,
+    }
+
 
 def _normalize_v3_content(value: str) -> str:
     """把 Web 文本归一化为 Core inbound 允许的无控制字符正文。"""

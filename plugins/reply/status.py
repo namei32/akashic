@@ -15,6 +15,41 @@ from plugins.reply.contract import (
 )
 
 Preview = Callable[[str], AbstractContextManager[StreamCallback]]
+_STREAM_MIN_INTERVAL_S = 1 / 30
+
+
+def _reply_structure(items: tuple[ReplyActivity, ...]) -> tuple[object, ...]:
+    """提取回复活动的结构签名；仅流式文本/思考/速率变化时签名不变。"""
+    return tuple(
+        (
+            item.session_id,
+            item.source,
+            item.handle,
+            item.active,
+            item.preview is not None,
+            None if item.preview is None else item.preview.message_id,
+            None if item.preview is None else item.preview.call_record_id,
+            None if item.preview is None else item.preview.retry_status,
+            None if item.preview is None else item.preview.attempt,
+        )
+        for item in items
+    )
+
+
+def _is_streaming_only(
+    previous: tuple[ReplyActivity, ...],
+    current: tuple[ReplyActivity, ...],
+) -> bool:
+    if _reply_structure(previous) != _reply_structure(current):
+        return False
+    for old, new in zip(previous, current):
+        if old.preview is not None and new.preview is not None:
+            if (
+                len(new.preview.text) < len(old.preview.text)
+                or len(new.preview.thinking) < len(old.preview.thinking)
+            ):
+                return False
+    return True
 
 
 class ReplyRead:
@@ -39,15 +74,45 @@ class ReplyRead:
                 return
             await changed.wait()
 
-    async def follow(self, session_id: str) -> AsyncGenerator[tuple[dict[str, object], ...], None]:
-        """订阅当前快照；慢读者合并通知，重连不重放旧 token。"""
+    async def follow(
+        self,
+        session_id: str,
+        *,
+        min_interval_s: float = _STREAM_MIN_INTERVAL_S,
+    ) -> AsyncGenerator[tuple[dict[str, object], ...], None]:
+        """订阅当前快照；纯流式增量按最小间隔合并，结构变化与关闭立即刷出。"""
         previous: tuple[ReplyActivity, ...] | None = None
+        last_yield: float | None = None
         while True:
             changed = self._state.changed
             current = self._state.snapshot(session_id)
             if current != previous or self._state.closed:
-                previous = current
-                yield tuple(asdict(item) for item in current)
+                if (
+                    min_interval_s > 0
+                    and previous is not None
+                    and last_yield is not None
+                    and not self._state.closed
+                    and _is_streaming_only(previous, current)
+                ):
+                    deadline = last_yield + min_interval_s
+                    while True:
+                        remaining = deadline - monotonic()
+                        if remaining <= 0 or self._state.closed:
+                            break
+                        try:
+                            _ = await asyncio.wait_for(changed.wait(), timeout=remaining)
+                        except TimeoutError:
+                            break
+                        changed = self._state.changed
+                        current = self._state.snapshot(session_id)
+                        if self._state.closed or not _is_streaming_only(previous, current):
+                            break
+                    changed = self._state.changed
+                    current = self._state.snapshot(session_id)
+                if current != previous or self._state.closed:
+                    previous = current
+                    last_yield = monotonic()
+                    yield tuple(asdict(item) for item in current)
             if self._state.closed:
                 return
             _ = await changed.wait()

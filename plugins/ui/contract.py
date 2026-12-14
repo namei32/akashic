@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import gzip
+import json
 import os
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from contextlib import aclosing
@@ -352,14 +353,125 @@ class MessageDisplayProviders:
         object.__setattr__(self, "result_values", MappingProxyType(dict(self.result_values)))
 
 
+_TOOL_RESULT_STR_LIMIT = 2048
+_TOOL_RESULT_JSON_LIMIT = 4096
+_TOOL_RESULT_DICT_MAX_KEYS = 16
+_TOOL_RESULT_DICT_STR_LIMIT = 256
+_TOOL_RESULT_LIST_MAX_ITEMS = 8
+_TOOL_RESULT_SUMMARY_BUDGET = 2048
+
+
+def _compact_nested_value(value: object) -> object:
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, str):
+        return value[:_TOOL_RESULT_DICT_STR_LIMIT] if len(value) > _TOOL_RESULT_DICT_STR_LIMIT else value
+    if isinstance(value, list):
+        nested = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+        return value if len(nested) <= _TOOL_RESULT_DICT_STR_LIMIT else f"[{len(value)} items]"
+    if isinstance(value, dict):
+        nested = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+        return value if len(nested) <= _TOOL_RESULT_DICT_STR_LIMIT else f"{{{len(value)} keys}}"
+    return value
+
+
+def _compact_json_summary(value: dict[object, object] | list[object], encoded: str) -> object:
+    if isinstance(value, dict):
+        items = list(value.items())
+        summary: dict[str, object] = {
+            str(key): _compact_nested_value(item)
+            for key, item in items[:_TOOL_RESULT_DICT_MAX_KEYS]
+        }
+        if len(items) > _TOOL_RESULT_DICT_MAX_KEYS:
+            summary["_omitted_keys"] = len(items) - _TOOL_RESULT_DICT_MAX_KEYS
+        if len(json.dumps(summary, ensure_ascii=False, separators=(",", ":"))) <= _TOOL_RESULT_SUMMARY_BUDGET:
+            return summary
+        return {
+            "_preview": encoded[:_TOOL_RESULT_STR_LIMIT // 2],
+            "_keys": [str(key)[:64] for key, _ in items[:_TOOL_RESULT_DICT_MAX_KEYS]],
+            "_total_keys": len(items),
+        }
+    preview_items = [_compact_nested_value(item) for item in value[:_TOOL_RESULT_LIST_MAX_ITEMS]]
+    if len(json.dumps(preview_items, ensure_ascii=False, separators=(",", ":"))) <= _TOOL_RESULT_SUMMARY_BUDGET:
+        return preview_items
+    return [encoded[:_TOOL_RESULT_STR_LIMIT // 2]]
+
+
+def _compact_tool_value(value: object) -> tuple[object, int | None]:
+    """超长工具输出压成有界预览并返回原 UTF-8 字节数；未超限返回 None。"""
+    if isinstance(value, str):
+        if len(value) <= _TOOL_RESULT_STR_LIMIT:
+            return value, None
+        return value[:_TOOL_RESULT_STR_LIMIT], len(value.encode("utf-8"))
+    if isinstance(value, (dict, list)):
+        encoded = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+        if len(encoded) <= _TOOL_RESULT_JSON_LIMIT:
+            return value, None
+        return _compact_json_summary(cast(dict[object, object] | list[object], value), encoded), len(encoded.encode("utf-8"))
+    return value, None
+
+
+def _compact_tool_result_part(part: dict[str, object]) -> dict[str, object]:
+    if part.get("kind") in {"artifact_ref", "reply_ref"}:
+        return part
+    updated: dict[str, object] | None = None
+    full_bytes = 0
+    for field_name in ("value", "rendered"):
+        if field_name not in part:
+            continue
+        compact_value, original_bytes = _compact_tool_value(part[field_name])
+        if original_bytes is not None:
+            if updated is None:
+                updated = dict(part)
+            updated[field_name] = compact_value
+            full_bytes = max(full_bytes, original_bytes)
+    if updated is None:
+        return part
+    updated["truncated"] = True
+    updated["full_bytes"] = full_bytes
+    return updated
+
+
+def compact_tool_result_rows(rows: list[dict[str, object]]) -> list[dict[str, object]]:
+    """按需裁剪列表页中的超大工具输出，保留原文点查能力，不改写持久化事实。"""
+    compacted: list[dict[str, object]] = []
+    for row in rows:
+        raw_body = row.get("body")
+        if not isinstance(raw_body, dict):
+            compacted.append(row)
+            continue
+        body = cast(dict[str, object], raw_body)
+        if body.get("kind") != "tool_result":
+            compacted.append(row)
+            continue
+        raw_parts = body.get("parts")
+        if not isinstance(raw_parts, list):
+            compacted.append(row)
+            continue
+        parts_list = cast(list[object], raw_parts)
+        parts = [
+            _compact_tool_result_part(cast(dict[str, object], part)) if isinstance(part, dict) else part
+            for part in parts_list
+        ]
+        if any(new is not old for new, old in zip(parts, parts_list)):
+            compacted.append({**row, "body": {**body, "parts": parts}})
+        else:
+            compacted.append(row)
+    return compacted
+
+
 async def read_message_rows(
     page: MessagePage, *, display_only: bool = False,
     reader: MessageDisplayReader | None = None,
+    compact_tool_results: bool = False,
 ) -> list[dict[str, object]]:
     """展示缺少业务 provider 时保留明确的 unavailable 状态。"""
-    if reader is None:
-        return message_rows(page, display_only=display_only)
-    return await reader(page, display_only=display_only)
+    rows = (
+        message_rows(page, display_only=display_only)
+        if reader is None
+        else await reader(page, display_only=display_only)
+    )
+    return compact_tool_result_rows(rows) if compact_tool_results else rows
 
 
 # 列表行只用首条消息做标题兜底，前端按单行截到 200 字；整段粘贴的首条消息不该随每次侧栏刷新整体下发。
@@ -542,7 +654,7 @@ def _part(
 # 不占事件循环；范围请求与不接受 gzip 的客户端走父类原路径，304 语义不变。
 _COMPRESSIBLE_SUFFIXES = (".css", ".html", ".js", ".json", ".map", ".svg", ".txt", ".wasm")
 _GZIP_MIN_BYTES = 8 * 1024
-_STATIC_GZIP_CACHE_LIMIT = 64
+_STATIC_GZIP_CACHE_LIMIT = 128
 _static_gzip_cache: dict[str, bytes] = {}
 
 
