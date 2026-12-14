@@ -57,3 +57,9 @@ id = "20261201_02_summary_coverage"
 path = "20261201_02_summary_coverage.py"
 depends = ["20261201_01_drop_generation_preparations"]
 transactional = true
+
+[[migrations]]
+id = "20261214_01_session_source_state_and_indexes"
+path = "20261214_01_session_source_state_and_indexes.py"
+depends = ["20261201_02_summary_coverage"]
+transactional = true

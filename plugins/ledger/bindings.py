@@ -12,6 +12,8 @@ from .log import MessageLog
 from plugins.ledger.contract import json_value
 
 _T = TypeVar("_T")
+# 工具菜单与摘要材料会在回合准备阶段预绑定全部候选；先暂存内存，实际被消息或 owner 记录引用时再同事务落盘。
+_DEFERRED_BINDING_SERVICES = frozenset({"tools.v1", "compaction.summaries.v2"})
 
 
 class Bindings:
@@ -47,7 +49,9 @@ class Bindings:
             allow_nan=False,
         )
         identity = hashlib.sha256(payload.encode()).hexdigest()
-        log.save_binding(identity, descriptor)
+        log.save_binding(
+            identity, descriptor, defer=service.name in _DEFERRED_BINDING_SERVICES,
+        )
         return identity
 
     def describe(self, identity: str, service: ServiceKey[Any]) -> Mapping[str, object]:
