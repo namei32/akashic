@@ -97,7 +97,7 @@ class WorkloadGenerationHost:
         *,
         workspace_id: str,
         health_probe: HealthProbe | None = None,
-        watch_interval_seconds: float = 5.0,
+        watch_interval_seconds: float = 15.0,
         on_health: HealthCallback | None = None,
         on_incident: IncidentCallback | None = None,
         on_failure: FailureCallback | None = None,
@@ -348,7 +348,7 @@ class WorkloadGenerationHost:
             while True:
                 await asyncio.sleep(self._watch_interval_seconds)
                 healthy, reason = await self._health_probe(
-                    url, self._watch_interval_seconds
+                    url, min(5.0, self._watch_interval_seconds)
                 )
                 if (
                     generation.state != "ready"

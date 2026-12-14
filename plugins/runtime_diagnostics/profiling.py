@@ -16,7 +16,7 @@ from typing import Literal
 
 from agent.plugin_composition.model import ServiceKey
 from core.common.file_io import run_file_io
-from .sampling import allocator_sample
+from .sampling import allocator_sample, pss_sample
 
 
 class ProfileBusy(RuntimeError):
@@ -113,6 +113,9 @@ class Profiles:
     def status(self) -> dict[str, object]:
         return copy.deepcopy(self._result)
 
+    def is_active(self) -> bool:
+        return self._owned or self._cpu is not None
+
     async def start(self, seconds: int, kind: Literal["memory", "cpu"] = "memory") -> dict[str, object]:
         """一个进程只开启一轮；其他 owner 的追踪器明确拒绝占用。"""
         if isinstance(seconds, bool) or not isinstance(seconds, int) or not 10 <= seconds <= 120:
@@ -136,12 +139,13 @@ class Profiles:
                 return self.status()
             if self._owned or tracemalloc.is_tracing():
                 raise ProfileBusy("已有内存剖析正在运行")
-            # mallinfo2 会持有分配器锁，只在运维发起的剖析首尾各读一次；先读，基线不含追踪器自身分配。
-            allocator = await run_file_io(allocator_sample)
+            # mallinfo2 与 smaps_rollup 会持分配器锁/mmap_lock，只在显式剖析首尾各读一次；先读不含追踪器开销。
+            allocator, pss_start = await run_file_io(lambda: (allocator_sample(), pss_sample()))
             tracemalloc.start(5)
             self._owned = True
             self._result = {"state": "running", "kind": "memory", "started_at": time.time(),
-                            "ends_at": time.time() + seconds, "seconds": seconds, "allocator_start": allocator}
+                            "ends_at": time.time() + seconds, "seconds": seconds, "allocator_start": allocator,
+                            "pss_start": pss_start}
             self._timer = asyncio.create_task(self._finish_after(seconds), name="diagnostics-profile")
             return self.status()
 
@@ -206,8 +210,9 @@ class Profiles:
 
     def _summarize(self) -> dict[str, object]:
         """仅保留统计与文件位置；不读取对象值、源码正文或局部变量。"""
-        # 先读分配器视图再拍快照，结束值不含快照自身的分配。
+        # 先读分配器与 PSS 视图再拍快照，结束值不含快照自身的分配。
         allocator = allocator_sample()
+        pss_end = pss_sample()
         current, peak = tracemalloc.get_traced_memory()
         overhead = tracemalloc.get_tracemalloc_memory()
         snapshot = tracemalloc.take_snapshot()
@@ -218,7 +223,7 @@ class Profiles:
                 frames.append({"file": _export_locator(frame.filename), "line": frame.lineno})
             rows.append({"bytes": stat.size, "count": stat.count, "frames": frames})
         return {"traced_bytes": current, "peak_bytes": peak, "overhead_bytes": overhead, "allocations": rows,
-                "allocator_end": allocator}
+                "allocator_end": allocator, "pss_end": pss_end}
 
     async def close(self) -> None:
         """卸载取消定时器并等待正在汇总的线程，不终止其他追踪器。"""

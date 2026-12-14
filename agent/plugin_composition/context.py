@@ -160,11 +160,14 @@ class Context:
     def _reserve_scope(self, *, releasable: bool = False) -> RuntimeScope | None:
         """在派发时保留准确 owner；生命周期与 Root 由其外层寿命保护。"""
         self._require_current()
-        binding = _lifecycle_binding.get()
-        if self._fiber._is_root or binding == (self, asyncio.current_task()):
+        if self._fiber._is_root:
             return None
-        current_scope = _current_runtime_scope()
-        owned = self._fiber._call_owned_by_current_task(active_only=True)
+        current = asyncio.current_task()
+        binding = _lifecycle_binding.get()
+        if binding is not None and binding[0] is self and binding[1] is current:
+            return None
+        current_scope = _current_runtime_scope(current)
+        owned = self._fiber._call_owned_by_current_task(active_only=True, current=current)
         outer_write = _has_entered_write_scope(current_scope) or (owned is not None and not owned._releasable)
         inherited_read = current_scope is not None and current_scope._call._releasable
         effective_releasable = False if outer_write else (releasable or inherited_read)
@@ -209,21 +212,20 @@ class Context:
         if inspect.iscoroutinefunction(operation):
             @wraps(operation)
             async def run_async(*args: Any, **kwargs: Any) -> object:
-                with self.call_scope(releasable=releasable):
+                scope = self._reserve_scope(releasable=releasable)
+                if scope is None:
+                    return await operation(*args, **kwargs)
+                with scope:
                     return await operation(*args, **kwargs)
             return cast(F, run_async)
 
         @wraps(operation)
         def run_sync(*args: Any, **kwargs: Any) -> object:
-            with self.call_scope(releasable=releasable):
-                result = operation(*args, **kwargs)
-                if inspect.isawaitable(result):
-                    if inspect.iscoroutine(result):
-                        result.close()
-                    elif isinstance(result, asyncio.Future):
-                        result.cancel()
-                    raise TypeError("同步入口不能返回 awaitable；请用 async 函数声明入口")
-                return result
+            scope = self._reserve_scope(releasable=releasable)
+            if scope is None:
+                return _check_sync_entrypoint_result(operation(*args, **kwargs))
+            with scope:
+                return _check_sync_entrypoint_result(operation(*args, **kwargs))
         return cast(F, run_sync)
 
     def read_entrypoint(self, operation: F) -> F:
@@ -844,7 +846,9 @@ _runtime_scope_binding: contextvars.ContextVar["RuntimeScope | None"] = (
 )
 
 
-def _current_runtime_scope() -> "RuntimeScope | None":
+def _current_runtime_scope(
+    current: asyncio.Task[object] | None = None,
+) -> "RuntimeScope | None":
     """Return the scope actually entered by the current task, if any.
 
     ContextVar 隐式继承到子 Task 不算授权：只有 entered_task 即当前
@@ -852,11 +856,11 @@ def _current_runtime_scope() -> "RuntimeScope | None":
     """
 
     scope = _runtime_scope_binding.get()
-    if (
-        scope is None
-        or scope._closed
-        or scope._entered_task is not asyncio.current_task()
-    ):
+    if scope is None or scope._closed:
+        return None
+    if current is None:
+        current = asyncio.current_task()
+    if scope._entered_task is not current:
         return None
     return scope
 
@@ -960,7 +964,7 @@ class RuntimeScope:
         # 同步完成：许可仍在途且未释放 → Fiber 记账改归属当前 Task →
         # 绑定 ContextVar。不判断 ACTIVE、不比较 Fiber 最新 token——
         # 排空期间已持许可仍有效。
-        parent = _current_runtime_scope()
+        parent = _current_runtime_scope(task)
         self._call._fiber._adopt_call(self._call)
         self._parent_scope = parent
         self._binding_token = _runtime_scope_binding.set(self)
@@ -1095,6 +1099,7 @@ class Fiber:
         # 接纳条件即 state==ACTIVE 且 activation token 匹配，不另设独立事实。
         # 许可对象本身即键——嵌套 scope 可据此取回当前 Task 的真实许可。
         self._in_flight_calls: dict[OwnerCall, asyncio.Task[object]] = {}
+        self._calls_by_task: dict[asyncio.Task[object], OwnerCall | list[OwnerCall]] = {}
         self._calls_idle = asyncio.Event()
         self._calls_idle.set()
         # activation-local 事实：就绪闸与 STOPPING 完成标志随每次 _load 重建。
@@ -1103,14 +1108,8 @@ class Fiber:
             self._activation_ready.set()
         self._stopping_completed = False
         self._lifecycle_started = False
-
-    @property
-    def path(self) -> str:
-        """诊断与拓扑使用父路径；局部名字只由当前父 Fiber 管理。"""
         segment = self.name.replace("~", "~0").replace("/", "~1")
-        if self.parent is None or self.parent._is_root:
-            return segment
-        return f"{self.parent.path}/{segment}"
+        self.path = segment if (parent is None or parent._is_root) else f"{parent.path}/{segment}"
 
     @property
     def missing_services(self) -> tuple[str, ...]:
@@ -1189,20 +1188,30 @@ class Fiber:
         call = OwnerCall(self, self._activation_token, self._admission_closed,
                          releasable=releasable)
         self._in_flight_calls[call] = current
+        self._add_task_call(current, call)
         self._calls_idle.clear()
         return call
 
-    def _call_owned_by_current_task(self, *, active_only: bool = False) -> OwnerCall | None:
+    def _call_owned_by_current_task(
+        self,
+        *,
+        active_only: bool = False,
+        current: asyncio.Task[object] | None = None,
+    ) -> OwnerCall | None:
         """返回当前 Task 持有的本 Fiber 在途许可；优先返回正在执行的非可释放许可。"""
 
-        current = asyncio.current_task()
         if current is None:
+            current = asyncio.current_task()
+            if current is None:
+                return None
+        entry = self._calls_by_task.get(current)
+        if entry is None:
             return None
+        if not isinstance(entry, list):
+            return None if active_only and entry._pending_scope else entry
         active_read: OwnerCall | None = None
         pending: OwnerCall | None = None
-        for call, task in self._in_flight_calls.items():
-            if task is not current:
-                continue
+        for call in entry:
             if call._pending_scope:
                 if pending is None:
                     pending = call
@@ -1237,8 +1246,29 @@ class Fiber:
             releasable=releasable,
         )
         self._in_flight_calls[call] = current
+        self._add_task_call(current, call)
         self._calls_idle.clear()
         return call
+
+    def _add_task_call(self, task: asyncio.Task[object], call: OwnerCall) -> None:
+        existing = self._calls_by_task.get(task)
+        if existing is None:
+            self._calls_by_task[task] = call
+        elif isinstance(existing, list):
+            existing.append(call)
+        else:
+            self._calls_by_task[task] = [existing, call]
+
+    def _drop_task_call(self, task: asyncio.Task[object], call: OwnerCall) -> None:
+        existing = self._calls_by_task.get(task)
+        if existing is call:
+            del self._calls_by_task[task]
+        elif isinstance(existing, list):
+            existing.remove(call)
+            if len(existing) == 1:
+                self._calls_by_task[task] = existing[0]
+            elif not existing:
+                del self._calls_by_task[task]
 
     def _adopt_call(self, call: OwnerCall) -> None:
         """Core-only：把一份在途许可的执行归属转交当前 Task。
@@ -1252,26 +1282,32 @@ class Fiber:
             raise CompositionError(
                 "OWNER_CALL_CONTEXT", f"{self.name} 的许可接管需要实际 Task 上下文"
             )
-        if call._released or self._in_flight_calls.get(call) is None:
+        previous = self._in_flight_calls.get(call)
+        if call._released or previous is None:
             raise CompositionError(
                 "OWNER_CALL_RELEASED", "许可已释放，不能接管"
             )
-        self._in_flight_calls[call] = current
+        if previous is not current:
+            self._drop_task_call(previous, call)
+            self._in_flight_calls[call] = current
+            self._add_task_call(current, call)
 
     # 持有本 activation 在途许可的 Task（同一调用的嵌套许可算一个）；宿主据此报告排空还在等多少调用。
     @property
     def in_flight_tasks(self) -> frozenset[asyncio.Task[object]]:
-        return frozenset(self._in_flight_calls.values())
+        return frozenset(self._calls_by_task)
 
     # 等已接纳的调用全部释放，不改变任何状态；只用于已停止接纳的 owner。
     async def wait_calls_idle(self) -> None:
         _ = await self._calls_idle.wait()
 
     def _end_call(self, call: OwnerCall) -> None:
-        if self._in_flight_calls.pop(call, None) is None:
+        owner_task = self._in_flight_calls.pop(call, None)
+        if owner_task is None:
             raise CompositionError(
                 "OWNER_CALL_RELEASED", f"{self.name} 的调用句柄不能重复释放"
             )
+        self._drop_task_call(owner_task, call)
         if not self._in_flight_calls:
             self._calls_idle.set()
 
@@ -1279,9 +1315,7 @@ class Fiber:
         """持有本 activation 在途调用的任务不能等待它自己的卸载。"""
 
         current = asyncio.current_task()
-        if current is not None and any(
-            task is current for task in self._in_flight_calls.values()
-        ):
+        if current is not None and current in self._calls_by_task:
             raise CompositionError(
                 "REENTRANT_CALL_WAIT",
                 f"{self.name} 的卸载不能等待该任务自己仍持有的在途调用",
@@ -1358,7 +1392,7 @@ class Fiber:
         # Fiber 重载获得新能力；Root Context 保持稳定身份。
         if not self._is_root:
             self.context = Context(self.root, self)
-        self.dependency_store = providers
+        self.root._set_fiber_dependencies(self, providers)
         self.error = None
         await asyncio.sleep(0)
         if (
@@ -1557,7 +1591,7 @@ class Fiber:
         # 6. 后取得的资源仍未关闭时，不提前释放它可能依赖的旧资源。
         for effect in reversed(tuple(self.effects)):
             await effect.aclose()
-        self.dependency_store = {}
+        self.root._set_fiber_dependencies(self, {})
         self._task_failures.clear()
         self._epoch = None
         self.state = next_state
@@ -1608,6 +1642,10 @@ class CompositionRoot:
         self._composition_revision = 0
         self._fibers: dict[int, Fiber] = {}
         self._providers: dict[ServiceKey[Any], _Provider] = {}
+        self._providers_by_owner: dict[int, dict[ServiceKey[Any], _Provider]] = {}
+        self._declared_dependents: dict[ServiceKey[Any], dict[int, Fiber]] = {}
+        self._bound_by_revision: dict[int, dict[int, Fiber]] = {}
+        self._bound_by_owner: dict[int, dict[int, int]] = {}
         self._health_entries: dict[tuple[int, str], _HealthEntry] = {}
         self._endpoints: dict[tuple[int, str], Endpoint] = {}
         self._endpoint_publisher = endpoint_publisher
@@ -1886,26 +1924,46 @@ class CompositionRoot:
             and (generation_id is None or fiber.runtime is not None and fiber.runtime.generation_id == generation_id)
         )
 
+    def _declared_consumers_of(self, owner: Fiber) -> Iterator[Fiber]:
+        for key in self._providers_by_owner.get(owner.fiber_id, ()):
+            bucket = self._declared_dependents.get(key)
+            if bucket:
+                for candidate in bucket.values():
+                    if candidate.state != FiberState.DISPOSED:
+                        yield candidate
+
+    def _bound_consumers_of(self, owner: Fiber) -> Iterator[Fiber]:
+        for candidate_id in self._bound_by_owner.get(owner.fiber_id, ()):
+            candidate = self._fibers.get(candidate_id)
+            if candidate is not None and candidate.state != FiberState.DISPOSED:
+                yield candidate
+
     def consumers(self, owners: Iterable[Fiber], *, declared: bool = False) -> tuple[Fiber, ...]:
         """计算子作用域与依赖闭包；换代前读固定边，换代后读当前声明。"""
         initial = set(owners)
         affected = set(initial)
-        changed = True
-        while changed:
-            changed = False
-            for candidate in self._fibers.values():
-                if candidate in affected or candidate.state == FiberState.DISPOSED:
-                    continue
-                providers = (
-                    (self._providers.get(key) for key in candidate.dependencies)
-                    if declared else candidate.dependency_store.values()
-                )
-                if candidate.parent in affected or any(
-                    provider is not None and provider.owner in affected for provider in providers
+        queue = deque(initial)
+        while queue:
+            owner = queue.popleft()
+            if owner.root is not self:
+                continue
+            for child in owner.children:
+                if (
+                    child not in affected
+                    and child.state != FiberState.DISPOSED
+                    and self._fibers.get(child.fiber_id) is child
                 ):
+                    affected.add(child)
+                    queue.append(child)
+            neighbors = (
+                self._declared_consumers_of(owner) if declared else self._bound_consumers_of(owner)
+            )
+            for candidate in neighbors:
+                if candidate not in affected:
                     affected.add(candidate)
-                    changed = True
-        return tuple(fiber for fiber in self._fibers.values() if fiber in affected - initial)
+                    queue.append(candidate)
+        result = affected - initial
+        return () if not result else tuple(sorted(result, key=lambda fiber: fiber.fiber_id))
 
     # 上游闭包：owner 固定持有的提供方及其父作用域；它们卸载时要等这些 owner 先关闭。
     def providers(self, owners: Iterable[Fiber]) -> tuple[Fiber, ...]:
@@ -1921,7 +1979,12 @@ class CompositionRoot:
                 if candidate not in affected and candidate.state != FiberState.DISPOSED:
                     affected.add(candidate)
                     queue.append(candidate)
-        return tuple(fiber for fiber in self._fibers.values() if fiber in affected - initial)
+        result = [
+            fiber for fiber in affected - initial
+            if self._fibers.get(fiber.fiber_id) is fiber
+        ]
+        result.sort(key=lambda fiber: fiber.fiber_id)
+        return tuple(result)
 
     def require_ready(self, fibers: Iterable[Fiber]) -> None:
         """核对实际登记的必需 Fiber 与其 health；可选分支不扩大就绪边界。"""
@@ -2062,6 +2125,8 @@ class CompositionRoot:
         self._next_fiber_id += 1
         parent.children.append(fiber)
         self._fibers[fiber.fiber_id] = fiber
+        for dep_key in fiber.dependencies:
+            self._declared_dependents.setdefault(dep_key, {})[fiber.fiber_id] = fiber
         self._bump_composition_revision()
         try:
             async with fiber._locked_transition():
@@ -2134,6 +2199,7 @@ class CompositionRoot:
             binding_contributors=binding_contributors,
         )
         self._providers[key] = provider
+        self._providers_by_owner.setdefault(owner.fiber_id, {})[key] = provider
         self._next_provider_revision += 1
         self._bump_composition_revision()
         return provider
@@ -2164,15 +2230,16 @@ class CompositionRoot:
             (registration.key,),
             exclude=registration.owner,
         )
-        pending = tuple(
-            fiber.name
-            for fiber in self._fibers.values()
-            if fiber is not registration.owner
-            and fiber.state != FiberState.DISPOSED
-            and any(
-                provider is registration
-                for provider in fiber.dependency_store.values()
+        bound = self._bound_by_revision.get(registration.revision)
+        pending = (
+            tuple(
+                fiber.name
+                for fid in sorted(bound)
+                if (fiber := bound[fid]) is not registration.owner
+                and fiber.state != FiberState.DISPOSED
             )
+            if bound
+            else ()
         )
         if pending:
             raise CompositionError(
@@ -2182,6 +2249,11 @@ class CompositionRoot:
         if self._providers.get(registration.key) is not registration:
             return
         del self._providers[registration.key]
+        owned = self._providers_by_owner.get(registration.owner.fiber_id)
+        if owned is not None and owned.get(registration.key) is registration:
+            del owned[registration.key]
+            if not owned:
+                del self._providers_by_owner[registration.owner.fiber_id]
         self._bump_composition_revision()
 
     def _active_provider(self, key: ServiceKey[Any]) -> _Provider | None:
@@ -2222,10 +2294,38 @@ class CompositionRoot:
     ) -> tuple[tuple[str, int], ...] | None:
         return self._provider_epoch(self._dependency_snapshot(dependencies))
 
+    def _set_fiber_dependencies(
+        self,
+        fiber: Fiber,
+        providers: dict[ServiceKey[Any], _Provider],
+    ) -> None:
+        old = fiber.dependency_store
+        if old:
+            for provider in old.values():
+                rev_bucket = self._bound_by_revision.get(provider.revision)
+                if rev_bucket is not None:
+                    rev_bucket.pop(fiber.fiber_id, None)
+                    if not rev_bucket:
+                        del self._bound_by_revision[provider.revision]
+                owner_id = provider.owner.fiber_id
+                owner_bucket = self._bound_by_owner.get(owner_id)
+                if owner_bucket is not None:
+                    count = owner_bucket.get(fiber.fiber_id, 0) - 1
+                    if count <= 0:
+                        owner_bucket.pop(fiber.fiber_id, None)
+                        if not owner_bucket:
+                            del self._bound_by_owner[owner_id]
+                    else:
+                        owner_bucket[fiber.fiber_id] = count
+        fiber.dependency_store = providers
+        if providers:
+            for provider in providers.values():
+                self._bound_by_revision.setdefault(provider.revision, {})[fiber.fiber_id] = fiber
+                owner_bucket = self._bound_by_owner.setdefault(provider.owner.fiber_id, {})
+                owner_bucket[fiber.fiber_id] = owner_bucket.get(fiber.fiber_id, 0) + 1
+
     async def _owner_became_active(self, owner: Fiber) -> None:
-        keys = tuple(
-            key for key, provider in self._providers.items() if provider.owner is owner
-        )
+        keys = tuple(self._providers_by_owner.get(owner.fiber_id, ()))
         await self._reconcile_dependents(keys, exclude=owner, isolate=True)
 
     async def _notify_provider_registered(self, registration: _Provider) -> None:
@@ -2244,17 +2344,19 @@ class CompositionRoot:
         )
 
     async def _owner_became_inactive(self, owner: Fiber) -> None:
-        keys = tuple(
-            key for key, provider in self._providers.items() if provider.owner is owner
-        )
+        keys = tuple(self._providers_by_owner.get(owner.fiber_id, ()))
         await self._reconcile_dependents(keys, exclude=owner)
         # 已请求 dispose 的消费者不会再 reconcile，但它仍可能欠着资源关闭。
-        pending = [
-            fiber.name
-            for fiber in self._fibers.values()
-            if fiber is not owner
-            and any(provider.owner is owner for provider in fiber.dependency_store.values())
-        ]
+        owner_bound = self._bound_by_owner.get(owner.fiber_id)
+        pending = (
+            [
+                fiber.name
+                for fid in sorted(owner_bound)
+                if (fiber := self._fibers.get(fid)) is not None and fiber is not owner
+            ]
+            if owner_bound
+            else []
+        )
         if pending:
             raise CompositionError(
                 "DEPENDENT_CLEANUP_PENDING",
@@ -2269,13 +2371,28 @@ class CompositionRoot:
     ) -> list[Fiber]:
         """Scan the same direct wait set used by provider reconciliation."""
 
-        return [
-            fiber
-            for fiber in tuple(self._fibers.values())
-            if fiber is not exclude
-            and fiber.state != FiberState.DISPOSED
-            and any(key in fiber.dependencies for key in keys)
-        ]
+        if not keys:
+            return []
+        if len(keys) == 1:
+            bucket = self._declared_dependents.get(keys[0])
+            if not bucket:
+                return []
+            return [
+                fiber
+                for fiber in tuple(bucket.values())
+                if fiber is not exclude and fiber.state != FiberState.DISPOSED
+            ]
+        found: dict[int, Fiber] = {}
+        for key in keys:
+            bucket = self._declared_dependents.get(key)
+            if not bucket:
+                continue
+            for fiber_id, fiber in bucket.items():
+                if fiber is not exclude and fiber.state != FiberState.DISPOSED:
+                    found[fiber_id] = fiber
+        if len(found) <= 1:
+            return list(found.values())
+        return [found[fiber_id] for fiber_id in sorted(found)]
 
     def _service_wait_set_for(
         self,
@@ -2293,16 +2410,11 @@ class CompositionRoot:
             )
         )
         if registration is not None:
-            for fiber in tuple(self._fibers.values()):
-                if (
-                    fiber is not owner
-                    and fiber.state != FiberState.DISPOSED
-                    and any(
-                        provider is registration
-                        for provider in fiber.dependency_store.values()
-                    )
-                ):
-                    queue.append(fiber)
+            rev_bucket = self._bound_by_revision.get(registration.revision)
+            if rev_bucket:
+                for fiber in tuple(rev_bucket.values()):
+                    if fiber is not owner and fiber.state != FiberState.DISPOSED:
+                        queue.append(fiber)
 
         affected: set[Fiber] = set()
         while queue:
@@ -2313,25 +2425,11 @@ class CompositionRoot:
             for child in tuple(fiber.children):
                 if child.state != FiberState.DISPOSED:
                     queue.append(child)
-            owned_keys = tuple(
-                key
-                for key, provider in self._providers.items()
-                if provider.owner is fiber
-            )
-            for consumer in self._dependent_fibers(
-                owned_keys,
-                exclude=fiber,
-            ):
-                queue.append(consumer)
-            for consumer in tuple(self._fibers.values()):
-                if (
-                    consumer is not fiber
-                    and consumer.state != FiberState.DISPOSED
-                    and any(
-                        provider.owner is fiber
-                        for provider in consumer.dependency_store.values()
-                    )
-                ):
+            for consumer in self._declared_consumers_of(fiber):
+                if consumer is not fiber and consumer not in affected:
+                    queue.append(consumer)
+            for consumer in self._bound_consumers_of(fiber):
+                if consumer is not fiber and consumer not in affected:
                     queue.append(consumer)
         return tuple(affected)
 
@@ -2600,6 +2698,14 @@ class CompositionRoot:
 
     def _remove_fiber(self, fiber: Fiber) -> None:
         if self._fibers.pop(fiber.fiber_id, None) is not None:
+            if fiber.dependency_store:
+                self._set_fiber_dependencies(fiber, {})
+            for dep_key in fiber.dependencies:
+                bucket = self._declared_dependents.get(dep_key)
+                if bucket is not None:
+                    bucket.pop(fiber.fiber_id, None)
+                    if not bucket:
+                        del self._declared_dependents[dep_key]
             self._bump_composition_revision()
 
     def _bump_composition_revision(self) -> None:
@@ -2622,6 +2728,16 @@ class CompositionRoot:
                 else f"{type(fiber.error).__name__}: {fiber.error}"
             ),
         )
+
+
+def _check_sync_entrypoint_result(result: object) -> object:
+    if inspect.isawaitable(result):
+        if inspect.iscoroutine(result):
+            result.close()
+        elif isinstance(result, asyncio.Future):
+            result.cancel()
+        raise TypeError("同步入口不能返回 awaitable；请用 async 函数声明入口")
+    return result
 
 
 def _error_message(error: BaseException) -> str:

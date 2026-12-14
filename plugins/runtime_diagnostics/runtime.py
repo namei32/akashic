@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 import gc
 import logging
 import os
@@ -14,8 +15,9 @@ from .sampling import memory_sample
 
 
 class Monitor:
-    def __init__(self, records: Records) -> None:
+    def __init__(self, records: Records, *, detailed_when: Callable[[], bool] | None = None) -> None:
         self.records = records
+        self._detailed_when = detailed_when
         self._gc_lock = threading.Lock()
         self._gc_started: dict[int, float] = {}
         self._gc_seconds = 0.0
@@ -50,7 +52,8 @@ class Monitor:
         count = 0
         while True:
             now = loop.time()
-            values = await run_file_io(lambda: memory_sample(detailed=count % 6 == 0))
+            detailed = self._detailed_when is not None and self._detailed_when() and count % 6 == 0
+            values = await run_file_io(lambda: memory_sample(detailed=detailed))
             with self._gc_lock:
                 gc_seconds = self._gc_seconds
             stats = gc.get_stats()

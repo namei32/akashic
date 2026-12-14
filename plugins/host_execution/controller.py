@@ -40,6 +40,9 @@ _NAME = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
 _IMAGE = re.compile(r"^[^\s@]+@sha256:[0-9a-f]{64}$")
 _IMAGE_PULL_TIMEOUT_S = 600.0
 _IMAGE_INSPECT_TIMEOUT_S = 30.0
+_DEFAULT_OWNER_POLL_SECONDS = 2.0
+_ACTIVE_OWNER_POLL_SECONDS = 5.0
+_IDLE_OWNER_POLL_SECONDS = 15.0
 _ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,511}$")
 _API_VERSION = "v1.47"
 _OWNER_LABEL = "com.akashic.workload"
@@ -276,7 +279,7 @@ class WorkloadControllerServer:
         socket_uid: int = 0,
         owner_container: str | None = None,
         owner_grace_seconds: float = 10.0,
-        owner_poll_seconds: float = 2.0,
+        owner_poll_seconds: float | None = None,
         host_egress_dir: Path | None = None,
         policy_path: Path | None = None,
     ) -> None:
@@ -295,10 +298,17 @@ class WorkloadControllerServer:
             if owner_container is None
             else _safe_segment(owner_container, "owner container")
         )
-        if owner_grace_seconds <= 0 or owner_poll_seconds <= 0:
+        if owner_grace_seconds <= 0 or (owner_poll_seconds is not None and owner_poll_seconds <= 0):
             raise ValueError("Workload owner grace/poll 必须大于零")
         self._owner_grace_seconds = owner_grace_seconds
-        self._owner_poll_seconds = owner_poll_seconds
+        if owner_poll_seconds is None:
+            self._owner_poll_seconds = _DEFAULT_OWNER_POLL_SECONDS
+            self._active_owner_poll_seconds = _ACTIVE_OWNER_POLL_SECONDS
+            self._idle_owner_poll_seconds = _IDLE_OWNER_POLL_SECONDS
+        else:
+            self._owner_poll_seconds = owner_poll_seconds
+            self._active_owner_poll_seconds = owner_poll_seconds
+            self._idle_owner_poll_seconds = owner_poll_seconds
         self._owner_seen_running = False
         self._owner_missing_since: float | None = None
         if workload_uid <= 0 or workload_gid <= 0:
@@ -322,6 +332,8 @@ class WorkloadControllerServer:
         self._closing = False
         self._requests: set[asyncio.Task[None]] = set()
         self._leases = self._load_leases()
+        self._had_leases = bool(self._leases)
+        self._leases_changed = asyncio.Event()
         self._image_active: str | None = None
         self._image_operation: _ImageOperation | None = None
         self._image_survivor: _ImageOperation | None = None
@@ -482,18 +494,33 @@ class WorkloadControllerServer:
 
         request.add_done_callback(finish)
 
+    def _owner_poll_delay(self) -> float:
+        if self._owner_missing_since is not None:
+            return self._owner_poll_seconds
+        if not self._leases:
+            return self._idle_owner_poll_seconds
+        if not self._owner_seen_running:
+            return self._owner_poll_seconds
+        return self._active_owner_poll_seconds
+
     async def _watch_owner(self) -> None:
         """Stop owned containers after the deployment owner disappears."""
 
         loop = asyncio.get_running_loop()
         while True:
+            self._leases_changed.clear()
             try:
                 await self._check_owner(loop.time())
             except asyncio.CancelledError:
                 raise
             except Exception:
                 logger.exception("Workload owner check failed; cleanup will retry")
-            await asyncio.sleep(self._owner_poll_seconds)
+            try:
+                await asyncio.wait_for(
+                    self._leases_changed.wait(), timeout=self._owner_poll_delay()
+                )
+            except TimeoutError:
+                pass
 
     async def _check_owner(self, now: float) -> None:
         """Apply one owner-liveness observation using the supplied monotonic time."""
@@ -1220,6 +1247,10 @@ class WorkloadControllerServer:
 
     def _save_leases(self) -> None:
         self._save_state(self._state_path, self._leases)
+        has_leases = bool(self._leases)
+        if has_leases and not self._had_leases:
+            self._leases_changed.set()
+        self._had_leases = has_leases
 
     @staticmethod
     def _save_state(path: Path, value: dict[str, dict[str, object]]) -> None:
@@ -1664,7 +1695,7 @@ async def main(arguments: tuple[str, ...], *, workspace: Path, config_path: Path
     parser.add_argument("--socket-uid", type=int, default=0)
     parser.add_argument("--owner-container")
     parser.add_argument("--owner-grace-seconds", type=float, default=10.0)
-    parser.add_argument("--owner-poll-seconds", type=float, default=2.0)
+    parser.add_argument("--owner-poll-seconds", type=float, default=None)
     parser.add_argument("--host-egress-dir", type=Path)
     parser.add_argument("--policy", type=Path, help="管理员只读工作负载政策")
     args = parser.parse_args(arguments)

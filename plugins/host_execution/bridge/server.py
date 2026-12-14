@@ -246,13 +246,27 @@ class HostBridgeService:
         for name in EXECUTION_ENV_NAMES:
             self._execution_env.pop(name, None)
         self._managers: dict[tuple[str, str], _ManagerLease] = {}
+        self._has_managers = asyncio.Event()
         self._lock = asyncio.Lock()
         self._claim_lock = asyncio.Lock()
         self._active_boot_id: str | None = None
 
     async def reap_expired(self) -> None:
         while True:
-            await asyncio.sleep(min(2.0, self._lease_timeout_s / 2))
+            if not self._managers:
+                self._has_managers.clear()
+                await self._has_managers.wait()
+                continue
+            now = time.monotonic()
+            earliest = min(
+                (lease.last_seen for lease in self._managers.values() if not lease.reaping),
+                default=None,
+            )
+            if earliest is None:
+                delay = min(15.0, self._lease_timeout_s / 2)
+            else:
+                delay = max(0.05, min(30.0, (earliest + self._lease_timeout_s) - now + 0.01))
+            await asyncio.sleep(delay)
             cutoff = time.monotonic() - self._lease_timeout_s
             async with self._claim_lock:
                 async with self._lock:
@@ -718,6 +732,7 @@ class HostBridgeService:
                     time.monotonic(),
                 )
                 self._managers[key] = lease
+                self._has_managers.set()
             else:
                 if lease.cleanup_failure is not None:
                     raise _ManagerUnavailable("Host Bridge manager cleanup 未确认，拒绝复用")
@@ -910,7 +925,7 @@ async def main(arguments: tuple[str, ...], *, workspace: Path, config_path: Path
     parser = argparse.ArgumentParser(description="Run the Akashic Host Bridge")
     parser.add_argument("--socket", type=Path, required=True)
     parser.add_argument("--token-file", type=Path, required=True)
-    parser.add_argument("--lease-timeout", type=float, default=10.0)
+    parser.add_argument("--lease-timeout", type=float, default=305.0)
     parser.add_argument("--artifact-root", type=Path, required=True)
     parser.add_argument("--release-commit", required=True)
     parser.add_argument("--toolchain-digest", required=True)
