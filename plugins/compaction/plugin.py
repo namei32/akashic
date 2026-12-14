@@ -582,6 +582,7 @@ async def apply(ctx: Context) -> None:
         })
         return {
             "reference": reference,
+            "prompt_reference": record.reference,
             "coverage": record.coverage.data(),
             "content": record.content,
         }
@@ -728,16 +729,11 @@ async def apply(ctx: Context) -> None:
         # 估算放得下却被 provider 拒绝时估算不可信：按它保留原文会把超窗内容一直留在尾部，只能选最深切点。
         rejected = hard_limit and before + output_reserve(request.max_output_tokens, window) <= window
         # 原文保留量来自实际 Model 投影，包含尚未闭合的尾部与当前输入。
-        for size in sizes:
+        soft_cap = int(window * SUMMARY_SOFT_LIMIT)
+
+        def _evaluate(size: int) -> tuple[int, int] | None:
             added = tuple(message for group in groups[:size] for message in group)
             covered = parent_ids | frozenset(message.message_id for message in added)
-            tail = projection.render(
-                snapshot,
-                after_seq=-1, covered_message_ids=covered,
-                fresh=True,
-                current_reminder=reminder if reminder_input_id is not None else None,
-                current_reminder_input_id=reminder_input_id,
-            )
             # 先用占位摘要核对完整输入；真实摘要生成后还会再次核对硬容量。
             planned = {**materials, "summary": {
                 "reference": "compaction-plan", "content": "待生成摘要",
@@ -749,20 +745,92 @@ async def apply(ctx: Context) -> None:
                 current_reminder_input_id=reminder_input_id, history_after=history_after,
             )
             if error is not None:
-                continue
-            planned_tokens[size] = projection.estimate(candidate)
-            if deepest is None:
-                deepest, deepest_tokens = size, projection.estimate(tail)
-                # 组边界已结算，工具配对完整；当前 Input 由 keep_input_ids 保留原文。
-                if rejected:
+                return None
+            tail = projection.render(
+                snapshot,
+                after_seq=-1, covered_message_ids=covered,
+                fresh=True,
+                current_reminder=reminder if reminder_input_id is not None else None,
+                current_reminder_input_id=reminder_input_id,
+            )
+            return projection.estimate(candidate), projection.estimate(tail)
+
+        size_list = list(sizes)
+        if len(size_list) >= 3 and size_list[0] == len(groups) and size_list[-1] == 1:
+            # 1. 先探测最深切点（覆盖全部已结算批次）；绝大多数情况单调，二分从 O(G) 降至 O(log G)。
+            top = size_list[0]
+            top_result = _evaluate(top)
+            if top_result is not None:
+                planned_tokens[top], top_tail = top_result
+                deepest, deepest_tokens = top, top_tail
+                if not rejected:
+                    if planned_tokens[top] <= soft_cap:
+                        fallback, retained_tokens = top, top_tail
+                        if top_tail >= config.keep_recent_tokens:
+                            selected = top
+                        else:
+                            low, high = 1, top - 1
+                            while low <= high:
+                                mid = (low + high) // 2
+                                mid_result = _evaluate(mid)
+                                if mid_result is None or mid_result[0] > soft_cap:
+                                    low = mid + 1
+                                    continue
+                                planned_tokens[mid], mid_tail = mid_result
+                                if mid_tail >= config.keep_recent_tokens:
+                                    selected, retained_tokens = mid, mid_tail
+                                    low = mid + 1
+                                else:
+                                    high = mid - 1
+                    else:
+                        # 最深切点超出软水位时退回原降序扫描，保持边界语义一致。
+                        for size in size_list[1:]:
+                            res = _evaluate(size)
+                            if res is None:
+                                continue
+                            planned_tokens[size], tail_est = res
+                            if planned_tokens[size] > soft_cap:
+                                continue
+                            if fallback is None:
+                                fallback, retained_tokens = size, tail_est
+                            if tail_est >= config.keep_recent_tokens:
+                                selected, retained_tokens = size, tail_est
+                                break
+            else:
+                for size in size_list[1:]:
+                    res = _evaluate(size)
+                    if res is None:
+                        continue
+                    planned_tokens[size], tail_est = res
+                    if deepest is None:
+                        deepest, deepest_tokens = size, tail_est
+                        if rejected:
+                            break
+                    if planned_tokens[size] > soft_cap:
+                        continue
+                    if fallback is None:
+                        fallback, retained_tokens = size, tail_est
+                    if tail_est >= config.keep_recent_tokens:
+                        selected, retained_tokens = size, tail_est
+                        break
+        else:
+            for size in size_list:
+                res = _evaluate(size)
+                if res is None:
+                    continue
+                planned_tokens[size], tail_est = res
+                if deepest is None:
+                    deepest, deepest_tokens = size, tail_est
+                    # 组边界已结算，工具配对完整；当前 Input 由 keep_input_ids 保留原文。
+                    if rejected:
+                        break
+                if planned_tokens[size] > soft_cap:
+                    continue
+                if fallback is None:
+                    fallback, retained_tokens = size, tail_est
+                if tail_est >= config.keep_recent_tokens:
+                    selected, retained_tokens = size, tail_est
                     break
-            if planned_tokens[size] > int(window * SUMMARY_SOFT_LIMIT):
-                continue
-            if fallback is None:
-                fallback, retained_tokens = size, projection.estimate(tail)
-            if projection.estimate(tail) >= config.keep_recent_tokens:
-                selected = size
-                break
         if selected is None:
             if not soft_due:
                 if fallback is None or fallback == 0:

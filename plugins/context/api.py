@@ -62,6 +62,8 @@ class Summary:
     reference: str
     coverage: SummaryCoverage
     content: str
+    # 可选的不可变记录身份：只用于 LLM 提示词正文，避免插件重载/重启导致 binding_id 漂移击穿 KV 缓存。
+    prompt_reference: str | None = None
 
     def __post_init__(self) -> None:
         if not self.reference or not isinstance(self.reference, str):
@@ -70,6 +72,10 @@ class Summary:
             raise TypeError("摘要必须声明覆盖范围")
         if not isinstance(self.content, str) or not self.content:
             raise ValueError("摘要正文不能为空")
+        if self.prompt_reference is not None and (
+            not isinstance(self.prompt_reference, str) or not self.prompt_reference
+        ):
+            raise ValueError("摘要提示词引用必须是非空字符串")
 
 
 @dataclass(frozen=True, slots=True)
@@ -157,14 +163,22 @@ def _summary(value: object) -> Summary | None:
     if value is None:
         return None
     data = _object(value, "summary")
-    if set(data) != {"reference", "coverage", "content"}:
+    if not {"reference", "coverage", "content"} <= set(data) <= {"reference", "coverage", "content", "prompt_reference"}:
         raise ValueError("summary 字段无效")
     reference = data["reference"]
     content = data["content"]
+    prompt_reference = data.get("prompt_reference")
     if not isinstance(reference, str) or not isinstance(content, str):
         raise TypeError("summary 的 reference/content 必须是字符串")
+    if prompt_reference is not None and not isinstance(prompt_reference, str):
+        raise TypeError("summary 的 prompt_reference 必须是字符串")
     coverage = data["coverage"]
-    return Summary(reference, coverage if isinstance(coverage, SummaryCoverage) else SummaryCoverage.decode(coverage), content)
+    return Summary(
+        reference,
+        coverage if isinstance(coverage, SummaryCoverage) else SummaryCoverage.decode(coverage),
+        content,
+        prompt_reference,
+    )
 
 
 def _reminder(value: object) -> Reminder:
@@ -211,6 +225,8 @@ def material_data(materials: Materials) -> MaterialData:
         "reference": materials.summary.reference,
         "coverage": materials.summary.coverage.data(),
         "content": materials.summary.content,
+        **({"prompt_reference": materials.summary.prompt_reference}
+           if materials.summary.prompt_reference is not None else {}),
     }
     return {
         "system_prompt": materials.system_prompt,

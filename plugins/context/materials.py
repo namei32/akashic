@@ -201,6 +201,8 @@ class MaterialView:
                     "reference": summary.reference,
                     "coverage": summary.coverage.data(),
                     "content": summary.content,
+                    **({"prompt_reference": summary.prompt_reference}
+                       if summary.prompt_reference is not None else {}),
                 }
         return None
 
