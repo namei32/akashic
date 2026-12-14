@@ -67,7 +67,7 @@ services:
       - "${AKASHIC_WEB_BIND_ADDRESS:-127.0.0.1}:${AKASHIC_PUBLISHED_WEB_PORT:-2236}:2236"
     healthcheck:
       test: ["CMD", "/opt/venv/bin/python", "/opt/akashic/source/docker/host-runtime/healthcheck.py"]
-      interval: 10s
+      interval: 30s
       timeout: 5s
       retries: 3
       start_period: "${AKASHIC_READINESS_TIMEOUT_S:-120}s"

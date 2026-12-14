@@ -22,7 +22,10 @@ if str(_SOURCE_ROOT) not in sys.path:
     # independent of this checkout.
     sys.path.insert(0, str(_SOURCE_ROOT))
 
-from agent.plugins.static_manifest import load_static_plugin_manifest
+from agent.plugins.static_manifest import (
+    load_static_plugin_manifest,
+    write_distribution_manifest_index,
+)
 from utils.timing import measure
 
 
@@ -488,6 +491,7 @@ def build(repository: Path, revision: str, output: Path) -> dict[str, object]:
         json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
     )
+    write_distribution_manifest_index(output)
     return report
 
 
