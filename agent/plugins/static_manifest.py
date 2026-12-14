@@ -7,7 +7,9 @@ import hashlib
 import json
 import os
 import re
+import stat
 import sys
+import tempfile
 from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -21,7 +23,9 @@ from agent.plugins.manifest import plugins_root
 _NAME = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
 _VERSION = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _IMAGE_REF = re.compile(r"^[^\s@]+@sha256:[0-9a-f]{64}$")
+_SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
 _PYTHON_COMMAND = re.compile(r"python(?:\d+(?:\.\d+)*)?(?:\.exe)?")
+MANIFEST_INDEX_FILENAME = "manifest-index.json"
 
 
 # 插件名规则的唯一出处：manifest 与 extra 仓库 index 的名字校验共用。
@@ -75,6 +79,9 @@ class StaticPluginManifest:
         return tuple(runtime.requirements for runtime in self.python)
 
 
+_BYPASS_DISTRIBUTION_INDEX: ContextVar[bool] = ContextVar("bypass_distribution_index", default=False)
+
+
 def load_static_plugin_manifest(plugin_root: Path) -> StaticPluginManifest:
     """不导入插件，只读取 plugin.py 身份和实际 requirements 文件。"""
 
@@ -82,6 +89,10 @@ def load_static_plugin_manifest(plugin_root: Path) -> StaticPluginManifest:
     root = plugin_root.resolve(strict=True)
     if plugin_root.is_symlink() or not root.is_dir():
         raise ValueError(f"插件 artifact 根必须是普通目录: {plugin_root}")
+    if not _BYPASS_DISTRIBUTION_INDEX.get():
+        indexed = lookup_distribution_manifest_entry(root)
+        if indexed is not None:
+            return indexed.manifest
     # 2. 身份与 requirements 都来自固定代码制品，不读取数据复制策略。
     name, version, api_version = load_plugin_identity(root)
     python = _python_runtimes(root)
@@ -123,6 +134,237 @@ def load_static_plugin_manifest(plugin_root: Path) -> StaticPluginManifest:
         ingress_guard=ingress_guard,
         images=images,
     )
+
+
+@dataclass(frozen=True, slots=True)
+class DistributionManifestEntry:
+    manifest: StaticPluginManifest
+    source_revision: str
+    runtime_revision: str
+    metadata_revision: bytes
+    dir_mtime_ns: int
+    plugin_py_mtime_ns: int
+    plugin_py_size: int
+
+
+_DISTRIBUTION_INDEX_CACHE: dict[str, tuple[tuple[str, str, str, str], tuple[tuple[int, int, int, int], ...], Mapping[str, DistributionManifestEntry]]] = {}
+
+
+def _is_readonly_path(path: str | Path, st: os.stat_result) -> bool:
+    if (st.st_mode & 0o222) == 0:
+        return True
+    try:
+        if os.statvfs(path).f_flag & os.ST_RDONLY:
+            return True
+    except (AttributeError, OSError):
+        pass
+    return not os.access(path, os.W_OK)
+
+
+def _report_plugin_names(report: object) -> list[str] | None:
+    raw = cast(dict[str, object], report).get("plugins") if isinstance(report, dict) else None
+    if not isinstance(raw, list) or not raw:
+        return None
+    names = [cast(str, cast(dict[str, object], row)["name"]) for row in cast(list[object], raw)
+             if isinstance(row, dict) and isinstance(cast(dict[str, object], row).get("name"), str)]
+    return names if len(names) == len(raw) else None
+
+
+def _parse_index_python(value: object) -> tuple[StaticPythonRuntime, ...] | None:
+    if not isinstance(value, list):
+        return None
+    items: list[StaticPythonRuntime] = []
+    for raw in cast(list[object], value):
+        if not isinstance(raw, dict) or set(cast(dict[str, object], raw)) != {"requirements", "runtime_root"}:
+            return None
+        req, rt_root = cast(dict[str, object], raw)["requirements"], cast(dict[str, object], raw)["runtime_root"]
+        if not isinstance(req, str) or not isinstance(rt_root, str) or not req or req != req.strip():
+            return None
+        posix = PurePosixPath(req.replace("\\", "/"))
+        if (_is_absolute_path(req) or posix.name != "requirements.txt"
+                or any(part in {"", ".", ".."} for part in posix.parts)
+                or "/".join(posix.parts) != req or rt_root != str(posix.parent)):
+            return None
+        items.append(StaticPythonRuntime(requirements=req, runtime_root=rt_root))
+    ordered = tuple(sorted(items, key=lambda item: item.requirements))
+    return ordered if list(ordered) == items and len({item.requirements for item in ordered}) == len(ordered) else None
+
+
+def _parse_index_entry(expected_name: str, raw: object) -> DistributionManifestEntry | None:
+    if not isinstance(raw, dict):
+        return None
+    data = cast(dict[str, object], raw)
+    try:
+        name, version, api_version = _name(data.get("name"), "name"), _version(data.get("version"), "version"), _integer(data, "api_version")
+    except PluginSourceContentError:
+        return None
+    python, entrypoints = _parse_index_python(data.get("python")), _cached_entrypoints(data.get("entrypoints"))
+    ingress_guard, raw_images = data.get("ingress_guard"), data.get("images")
+    source_rev, runtime_rev = data.get("source_revision"), data.get("runtime_revision")
+    dir_mtime, py_mtime, py_size = data.get("dir_mtime_ns"), data.get("plugin_py_mtime_ns"), data.get("plugin_py_size")
+    if (name != expected_name or api_version != 3 or python is None or entrypoints is None
+            or not isinstance(ingress_guard, bool) or not isinstance(raw_images, list)
+            or not isinstance(source_rev, str) or _SHA256_HEX.fullmatch(source_rev) is None
+            or not isinstance(runtime_rev, str) or _SHA256_HEX.fullmatch(runtime_rev) is None
+            or type(dir_mtime) is not int or type(py_mtime) is not int or type(py_size) is not int or py_size < 0):
+        return None
+    images = tuple(item for item in cast(list[object], raw_images) if isinstance(item, str) and _IMAGE_REF.fullmatch(item) is not None)
+    if len(images) != len(raw_images) or len(set(images)) != len(images):
+        return None
+    identity: dict[str, object] = {
+        "name": name, "version": version, "api_version": api_version,
+        "python": [{"requirements": item.requirements, "runtime_root": item.runtime_root} for item in python],
+        **({"entrypoints": dict(entrypoints)} if entrypoints else {}),
+        **({"ingress_guard": True} if ingress_guard else {}),
+    }
+    digest = hashlib.sha256(json.dumps(identity, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")).hexdigest()
+    if data.get("identity_digest") != digest:
+        return None
+    manifest = StaticPluginManifest(
+        name=name, version=version, api_version=api_version, python=python,
+        identity_digest=digest, entrypoints=entrypoints, ingress_guard=ingress_guard, images=images,
+    )
+    return DistributionManifestEntry(manifest, source_rev, runtime_rev, bytes.fromhex(source_rev), dir_mtime, py_mtime, py_size)
+
+
+def _index_stamp(paths: tuple[str, str, str, str]) -> tuple[tuple[int, int, int, int], ...] | None:
+    try:
+        return tuple((st.st_mode, st.st_ino, st.st_mtime_ns, st.st_size) for st in (os.lstat(p) for p in paths))
+    except OSError:
+        return None
+
+
+def _load_distribution_index(distribution: Path) -> Mapping[str, DistributionManifestEntry] | None:
+    dist_s = str(distribution)
+    sources_s = os.path.join(dist_s, "sources")
+    paths = (dist_s, os.path.join(dist_s, "distribution.json"), os.path.join(dist_s, MANIFEST_INDEX_FILENAME), sources_s)
+    try:
+        stats = tuple(os.lstat(path) for path in paths)
+        if (not stat.S_ISDIR(stats[0].st_mode) or not stat.S_ISREG(stats[1].st_mode)
+                or not stat.S_ISREG(stats[2].st_mode) or not stat.S_ISDIR(stats[3].st_mode)
+                or not all(_is_readonly_path(path, st) for path, st in zip(paths, stats, strict=True))):
+            return None
+        report_bytes = Path(paths[1]).read_bytes()
+        report_obj, index_obj = json.loads(report_bytes), json.loads(Path(paths[2]).read_bytes())
+        with os.scandir(paths[3]) as scan:
+            actual = list(scan)
+    except (OSError, ValueError):
+        return None
+    stamp = tuple((st.st_mode, st.st_ino, st.st_mtime_ns, st.st_size) for st in stats)
+    names = _report_plugin_names(report_obj)
+    if names is None or not isinstance(index_obj, dict):
+        return None
+    report, index = cast(dict[str, object], report_obj), cast(dict[str, object], index_obj)
+    raw_plugins, expected_names = index.get("plugins"), set(names)
+    if not (isinstance(raw_plugins, dict) and set(raw_plugins) == expected_names
+            and type(index.get("schema_version")) is int and index["schema_version"] == 1
+            and index.get("distribution_sha256") == hashlib.sha256(report_bytes).hexdigest()
+            and index.get("source_commit") == report.get("source_commit")
+            and index.get("source_tree") == report.get("source_tree")
+            and index.get("marketplace") == report.get("marketplace")
+            and type(index.get("sources_mtime_ns")) is int and index["sources_mtime_ns"] == stats[3].st_mtime_ns
+            and all(not item.is_symlink() and item.is_dir(follow_symlinks=False) for item in actual)
+            and {item.name for item in actual} == expected_names):
+        return None
+    entries: dict[str, DistributionManifestEntry] = {}
+    for name, raw_entry in cast(dict[str, object], raw_plugins).items():
+        parsed = _parse_index_entry(name, raw_entry)
+        if parsed is None:
+            return None
+        entries[name] = parsed
+    if len(_DISTRIBUTION_INDEX_CACHE) >= 16:
+        _DISTRIBUTION_INDEX_CACHE.clear()
+    _DISTRIBUTION_INDEX_CACHE[sources_s] = (paths, stamp, entries)
+    return entries
+
+
+def lookup_distribution_manifest_entry(plugin_root: Path) -> DistributionManifestEntry | None:
+    """从已核验的只读发行版 manifest-index.json O(1) 读取插件清单与摘要；异常或可写一律回退实时扫描。"""
+    root_s = os.fspath(plugin_root)
+    sources_s, name = os.path.split(root_s)
+    cached = _DISTRIBUTION_INDEX_CACHE.get(sources_s)
+    if cached is not None:
+        c_paths, c_stamp, entries = cached
+        if _index_stamp(c_paths) != c_stamp:
+            _ = _DISTRIBUTION_INDEX_CACHE.pop(sources_s, None)
+            entries = _load_distribution_index(Path(c_paths[0]))
+    else:
+        try:
+            if not stat.S_ISDIR(os.lstat(root_s).st_mode):
+                return None
+            root = plugin_root.resolve(strict=True)
+        except OSError:
+            return None
+        if root.parent.name != "sources":
+            return None
+        root_s, name = str(root), root.name
+        entries = _load_distribution_index(root.parent.parent)
+    entry = None if entries is None else entries.get(name)
+    if entry is None:
+        return None
+    py_s = os.path.join(root_s, "plugin.py")
+    try:
+        dir_st, py_st = os.lstat(root_s), os.lstat(py_s)
+    except OSError:
+        return None
+    if (not stat.S_ISDIR(dir_st.st_mode) or not stat.S_ISREG(py_st.st_mode)
+            or not _is_readonly_path(root_s, dir_st) or not _is_readonly_path(py_s, py_st)
+            or dir_st.st_mtime_ns != entry.dir_mtime_ns
+            or py_st.st_mtime_ns != entry.plugin_py_mtime_ns or py_st.st_size != entry.plugin_py_size):
+        return None
+    return entry
+
+
+def write_distribution_manifest_index(distribution: Path) -> dict[str, object]:
+    """为发行版 sources/ 生成与 distribution.json SHA-256 绑定的只读索引文件。"""
+    from agent.plugins.input_preparation import source_revisions
+
+    dist = distribution.expanduser().resolve(strict=True)
+    report_path, sources_dir = dist / "distribution.json", dist / "sources"
+    if report_path.is_symlink() or not report_path.is_file() or sources_dir.is_symlink() or not sources_dir.is_dir():
+        raise ValueError(f"发行版目录缺少有效 distribution.json 或 sources/: {dist}")
+    report_bytes = report_path.read_bytes()
+    report_obj = json.loads(report_bytes)
+    names = _report_plugin_names(report_obj)
+    if names is None:
+        raise ValueError("distribution report 无效或缺少插件条目")
+    report = cast(dict[str, object], report_obj)
+    plugins: dict[str, dict[str, object]] = {}
+    token = _BYPASS_DISTRIBUTION_INDEX.set(True)
+    try:
+        for name in names:
+            plugin_dir = sources_dir / name
+            manifest = load_static_plugin_manifest(plugin_dir)
+            if manifest.name != name:
+                raise ValueError(f"distribution source identity mismatch: {name}")
+            source_rev, runtime_rev = source_revisions(plugin_dir)
+            dir_st, py_st = os.lstat(plugin_dir), os.lstat(plugin_dir / "plugin.py")
+            plugins[name] = {
+                "name": manifest.name, "version": manifest.version, "api_version": manifest.api_version,
+                "python": [{"requirements": item.requirements, "runtime_root": item.runtime_root} for item in manifest.python],
+                "identity_digest": manifest.identity_digest, "entrypoints": [list(item) for item in manifest.entrypoints],
+                "ingress_guard": manifest.ingress_guard, "images": list(manifest.images),
+                "source_revision": source_rev, "runtime_revision": runtime_rev,
+                "dir_mtime_ns": dir_st.st_mtime_ns, "plugin_py_mtime_ns": py_st.st_mtime_ns, "plugin_py_size": py_st.st_size,
+            }
+    finally:
+        _BYPASS_DISTRIBUTION_INDEX.reset(token)
+    document: dict[str, object] = {
+        "schema_version": 1, "distribution_sha256": hashlib.sha256(report_bytes).hexdigest(),
+        "source_commit": report["source_commit"], "source_tree": report["source_tree"],
+        "marketplace": report["marketplace"], "sources_mtime_ns": os.lstat(sources_dir).st_mtime_ns, "plugins": plugins,
+    }
+    descriptor, temporary_name = tempfile.mkstemp(prefix=f".{MANIFEST_INDEX_FILENAME}.", dir=dist)
+    temporary = Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            _ = stream.write(json.dumps(document, ensure_ascii=False, separators=(",", ":"), sort_keys=True) + "\n")
+        os.chmod(temporary, 0o644)
+        os.replace(temporary, dist / MANIFEST_INDEX_FILENAME)
+    finally:
+        temporary.unlink(missing_ok=True)
+    _ = _DISTRIBUTION_INDEX_CACHE.pop(str(sources_dir), None)
+    return document
 
 
 # 入口守卫插件被选中即要求守卫在场；声明必须是顶层字面 True，发现阶段不执行插件。

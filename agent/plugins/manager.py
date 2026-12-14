@@ -117,6 +117,7 @@ from agent.plugins.static_manifest import (
     PluginSourceContentError,
     command_python_runtime,
     load_static_plugin_manifest,
+    lookup_distribution_manifest_entry,
     materialize_command,
     source_error_details,
 )
@@ -375,8 +376,7 @@ class PluginManager:
     def watch_revision(self) -> dict[str, str]:
         """分别记录每个输入的磁盘变化，不把一次选择变更扩成全量更新。"""
         manifest = plugin_choices(self._workspace, self._distribution.root)
-        probe = self._watch_probe(manifest)
-        if probe is not None and probe == self._watch_fingerprint:
+        if self._watch_fingerprint is not None and self._watch_probe(manifest) == self._watch_fingerprint:
             return dict(self._watch_result)
         revisions: dict[str, bytes] = {}
         root_map: dict[str, str] = {}
@@ -2534,7 +2534,11 @@ class PluginManager:
         for index, (ref, record) in enumerate(zip(components, records, strict=True)):
             code_dir = Path(cast(str, record["code"])).resolve(strict=True)
             is_distribution_input(record, code_dir)
-            revision, runtime_revision = source_revisions(code_dir)
+            indexed = lookup_distribution_manifest_entry(code_dir)
+            if indexed is not None:
+                revision, runtime_revision = indexed.source_revision, indexed.runtime_revision
+            else:
+                revision, runtime_revision = source_revisions(code_dir)
             plugin_id = cast(str, record["plugin_id"])
             if plugin_id in generations:
                 raise ValueError(f"选择重复包含插件: {plugin_id}")
@@ -2544,7 +2548,7 @@ class PluginManager:
             module_path = f"_akashic_plugin_{namespace}_{index}"
             generation_id = f"{plugin_id}:{namespace}:{index}"
             scope = PluginScope(plugin_id, generation_id=generation_id)
-            manifest = load_static_plugin_manifest(code_dir)
+            manifest = indexed.manifest if indexed is not None else load_static_plugin_manifest(code_dir)
             if manifest.name != plugin_id.split("@", 1)[0]:
                 raise ValueError(f"已安装插件身份改变: {plugin_id}")
             projection, config_revision = load_config(data_dir)
@@ -2971,6 +2975,9 @@ def _source_failure_key_for_mod(mod: Mapping[str, str]) -> str:
 
 def _source_metadata_revision(plugin_dir: Path) -> bytes:
     """按原顺序读取当前文件元数据，不为每个条目构造 Path。"""
+    indexed = lookup_distribution_manifest_entry(plugin_dir)
+    if indexed is not None:
+        return indexed.metadata_revision
     digest = hashlib.sha256()
     excluded = SOURCE_EXCLUDED_NAMES
     for current, directories, filenames in os.walk(plugin_dir, followlinks=False):

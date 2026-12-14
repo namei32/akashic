@@ -23,14 +23,16 @@ esac
 test -r "$CONFIG"
 test -r /opt/akashic/runtime-info.json
 
-/opt/venv/bin/python /opt/akashic/source/scripts/distribution_runtime.py check \
-    --runtime-info /opt/akashic/runtime-info.json \
-    --expected-commit "$EXPECTED_COMMIT" \
+RUNTIME_CHECK_ARGS=(
+    --runtime-info /opt/akashic/runtime-info.json
+    --expected-commit "$EXPECTED_COMMIT"
     --expected-tree "$EXPECTED_TREE"
+)
 
 if [[ "${1:-}" == "publish" ]]; then
     shift
     exec /opt/venv/bin/python /opt/akashic/source/scripts/install_plugin_distribution.py \
+        "${RUNTIME_CHECK_ARGS[@]}" \
         --distribution /opt/akashic/distribution \
         --bundle /opt/akashic/distribution/bundles/"${AKASHIC_PLUGIN_BUNDLE:-base}".toml \
         --workspace "$WORKSPACE" --plugins-home "$PLUGIN_HOME" --config "$CONFIG" \
@@ -44,38 +46,42 @@ mkdir -p "$WORKSPACE" "$PLUGIN_HOME"
 if [[ "${1:-}" == "ensure" ]]; then
     shift
     exec /opt/venv/bin/python /opt/akashic/source/scripts/install_plugin_distribution.py \
+        "${RUNTIME_CHECK_ARGS[@]}" \
         --distribution /opt/akashic/distribution \
         --bundle /opt/akashic/distribution/bundles/"${AKASHIC_PLUGIN_BUNDLE:-base}".toml \
         --workspace "$WORKSPACE" --plugins-home "$PLUGIN_HOME" --config "$CONFIG" \
         --ensure-bundle --receipt "$WORKSPACE/runtime/distribution-install.json" "$@"
 fi
 
-# 补装是否完成以"选择已经提交"为判据：首装中途失败时回执已写、选择仍是空，重试仍要补装；
-# 选择已提交的实例由 akashic-release 在停机前处理，启动不联网（没有缺口本来也不联网）。
-extra_args=()
-selection_committed="$(/opt/venv/bin/python - "$WORKSPACE/runtime/plugin-stable.json" <<'PY'
-import json, sys
-from pathlib import Path
-path = Path(sys.argv[1])
-print("1" if path.exists() and json.loads(path.read_text(encoding="utf-8")).get("root_ref") else "0")
-PY
-)"
-if [[ "$selection_committed" != "1" ]]; then
-    extra_args=(--extra-repo "${AKASHIC_EXTRA_REPO:-https://github.com/namei32/akashic-plugins.git}")
+command="${1:-gateway}"
+shift || true
+
+# 单次 Python 预检内完成 runtime-info 校验、选择提交态判断与 ensure-bundle 迁移；
+# 仅 gateway 正常启动把绑定 PID 与状态摘要的一次性迁移凭据交给 exec 后的 main.py，避免重复跑 Yoyo。
+migration_receipt_args=()
+migration_receipt=""
+unset AKASHIC_STARTUP_MIGRATION_RECEIPT
+if [[ "$command" == "gateway" ]]; then
+    migration_receipt="/tmp/.akashic-preflight-migration-$$.json"
+    migration_receipt_args=(--migration-receipt "$migration_receipt")
 fi
 
 /opt/venv/bin/python /opt/akashic/source/scripts/install_plugin_distribution.py \
+    "${RUNTIME_CHECK_ARGS[@]}" \
     --distribution /opt/akashic/distribution \
     --bundle /opt/akashic/distribution/bundles/"${AKASHIC_PLUGIN_BUNDLE:-base}".toml \
     --workspace "$WORKSPACE" \
     --plugins-home "$PLUGIN_HOME" \
     --config "$CONFIG" \
-    --ensure-bundle "${extra_args[@]}" \
-    --receipt "$WORKSPACE/runtime/distribution-install.json"
+    --ensure-bundle \
+    --auto-extra-repo "${AKASHIC_EXTRA_REPO:-https://github.com/namei32/akashic-plugins.git}" \
+    --receipt "$WORKSPACE/runtime/distribution-install.json" \
+    "${migration_receipt_args[@]}"
 
-command="${1:-gateway}"
 export AKASHIC_DOCKER_RUNTIME=1
-shift || true
+if [[ -n "$migration_receipt" ]]; then
+    export AKASHIC_STARTUP_MIGRATION_RECEIPT="$migration_receipt"
+fi
 exec /opt/venv/bin/python /opt/akashic/source/main.py \
     "$command" \
     --config "$CONFIG" \

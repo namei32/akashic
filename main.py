@@ -272,6 +272,9 @@ def _print_init_summary(summary: InitSummary) -> None:
             print(f"  {step}")
 
 
+_STARTUP_MIGRATION_RECEIPT_ENV = "AKASHIC_STARTUP_MIGRATION_RECEIPT"
+
+
 def _prepare_startup_migrations(
     args: list[str],
     config_path: Path,
@@ -279,6 +282,7 @@ def _prepare_startup_migrations(
 ) -> MigrationOutcome | None:
     """只为会加载本地 runtime 的命令执行启动迁移。"""
 
+    receipt_env = os.environ.pop(_STARTUP_MIGRATION_RECEIPT_ENV, None)
     command = args[0] if args and not args[0].startswith("--") else ""
     if command not in {
         "",
@@ -299,6 +303,11 @@ def _prepare_startup_migrations(
         return None
     if command == "gateway" and os.environ.get("AKASHIC_SUPERVISED") == "1":
         return None
+    if command == "gateway" and receipt_env:
+        from scripts.distribution_runtime import verify_startup_migration_receipt
+
+        if verify_startup_migration_receipt(Path(receipt_env), config_path=config_path, workspace=workspace):
+            return None
     from agent.migrations import migrate_installation
 
     outcome = migrate_installation(config_path, workspace)

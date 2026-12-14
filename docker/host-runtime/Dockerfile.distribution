@@ -109,6 +109,8 @@ RUN --mount=type=cache,target=/root/.cache/pip \
         --workspace /tmp/akashic-distribution-workspace \
         --plugins-home /tmp/akashic-distribution-plugins \
         --verify-only \
+    && /opt/venv/bin/python /opt/akashic/source/scripts/distribution_runtime.py write-manifest-index \
+        --distribution /opt/akashic/distribution \
     && /opt/venv/bin/python /opt/akashic/source/scripts/distribution_runtime.py write \
         --distribution /opt/akashic/distribution \
         --output /opt/akashic/runtime-info.json \

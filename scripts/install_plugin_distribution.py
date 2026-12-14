@@ -1663,6 +1663,14 @@ def _write_receipt(path: Path, result: dict[str, Any]) -> None:
         temporary.unlink(missing_ok=True)
 
 
+def _selection_is_committed(workspace: Path) -> bool:
+    path = workspace.expanduser().resolve(strict=False) / "runtime" / "plugin-stable.json"
+    if not path.exists():
+        return False
+    document = json.loads(path.read_text(encoding="utf-8"))
+    return isinstance(document, dict) and bool(document.get("root_ref"))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--distribution", type=Path, required=True)
@@ -1672,6 +1680,9 @@ def main() -> None:
     parser.add_argument("--config", type=Path)
     parser.add_argument("--core-root", type=Path)
     parser.add_argument("--receipt", type=Path)
+    parser.add_argument("--runtime-info", type=Path, help="容器启动预检：核对 runtime-info.json 身份")
+    parser.add_argument("--expected-commit", help="容器启动预检：期望 sourceCommit")
+    parser.add_argument("--expected-tree", help="容器启动预检：期望 sourceTree")
     parser.add_argument("--verify-only", action="store_true")
     parser.add_argument("--ensure-bundle", action="store_true")
     parser.add_argument("--publish", action="store_true")
@@ -1681,12 +1692,24 @@ def main() -> None:
     parser.add_argument("--preflight-only", action="store_true")
     parser.add_argument("--closed-boot", help=argparse.SUPPRESS)
     parser.add_argument("--extra-repo", help="--ensure-bundle：preset 启用而发行版已不再自带的插件从该 extra 仓库补装")
+    parser.add_argument("--auto-extra-repo", help="--ensure-bundle：仅在选择尚未提交且未显式指定 extra 来源时启用该仓库")
     parser.add_argument("--extra-inputs", type=Path, help="--ensure-bundle：预先下载好的 extra 输入目录（不联网）")
     parser.add_argument("--prefetch-extra", type=Path, help="只联网取好首次安装需要的 extra 包（含 wheel）到该目录，之后用 --extra-inputs 离线安装")
     parser.add_argument("--install-extra", default="", help="首次安装选定要装的 extra 包（逗号分隔的 manifest 名）")
     parser.add_argument("--profile-patch", type=Path, help="--ensure-bundle：首次安装的选择（bundle.patch.toml 内容），初始化后写入")
     parser.add_argument("--allow-retire", action="store_true", help="--ensure-bundle：确认让在用而发行版不再提供、上游也没有的内置插件消失")
+    parser.add_argument("--migration-receipt", type=Path, help="--ensure-bundle：写入供 exec main.py 核验的一次性启动迁移凭据")
     args = parser.parse_args()
+
+    runtime_check = (args.runtime_info, args.expected_commit, args.expected_tree)
+    if any(item is not None for item in runtime_check):
+        if not all(item is not None for item in runtime_check):
+            parser.error("--runtime-info、--expected-commit、--expected-tree 必须同时提供")
+        from scripts.distribution_runtime import check_runtime_info
+
+        check_runtime_info(args.runtime_info, source_commit=args.expected_commit, source_tree=args.expected_tree)
+    if args.migration_receipt is not None and not args.ensure_bundle:
+        parser.error("--migration-receipt 仅适用于 --ensure-bundle")
 
     if args.prefetch_extra is not None:
         if args.extra_repo is None:
@@ -1726,6 +1749,14 @@ def main() -> None:
         if args.ensure_bundle:
             if args.receipt is None:
                 parser.error("--ensure-bundle 必须提供 --receipt")
+            from scripts.distribution_runtime import clear_startup_migration_receipt, write_startup_migration_receipt
+
+            if args.migration_receipt is not None:
+                clear_startup_migration_receipt(args.migration_receipt)
+            extra_repo = args.extra_repo
+            if extra_repo is None and args.extra_inputs is None and args.auto_extra_repo:
+                if not _selection_is_committed(args.workspace):
+                    extra_repo = args.auto_extra_repo
             with measure("runtime.inputs"):
                 result = ensure_bundle(
                     args.distribution,
@@ -1734,13 +1765,18 @@ def main() -> None:
                     plugins_home=args.plugins_home,
                     config_path=args.config,
                     receipt_path=args.receipt,
-                    extra_repo=args.extra_repo,
+                    extra_repo=extra_repo,
                     extra_inputs=args.extra_inputs,
                     allow_retire=args.allow_retire,
                     install_extra=tuple(item for item in args.install_extra.split(",") if item),
                     profile_patch=args.profile_patch,
                 )
             _repair_resources_best_effort(args.workspace.expanduser().resolve(strict=False))
+            if args.migration_receipt is not None and not result.get("recovery_pending"):
+                write_startup_migration_receipt(
+                    args.migration_receipt, distribution=args.distribution, workspace=args.workspace,
+                    plugins_home=args.plugins_home, config_path=args.config, target_pid=os.getppid(),
+                )
         else:
             result = install_bundle(
                 args.distribution,
