@@ -136,6 +136,16 @@ def absorbed_plugin_ids(distribution: Path | None = None) -> dict[str, str]:
     return read_absorbed(distribution)
 
 
+def plugin_name_of(plugin_id: str) -> str:
+    """剥离可选 @marketplace 后缀，返回规范插件名。"""
+    return plugin_id.partition("@")[0]
+
+
+def is_choice_enabled(choices: Mapping[str, bool], plugin_id: str) -> bool:
+    """没有显式选择行时，内置身份默认启用，带 @ 的外置安装默认不启用。"""
+    return choices.get(plugin_id, "@" not in plugin_id)
+
+
 # 用户 patch 怎么写都不能让被吸收的身份进入组合：这里一律当作未启用。
 def plugin_choices(workspace: Path, distribution: Path | None = None) -> dict[str, bool]:
     absorbed = absorbed_plugin_ids(distribution)
