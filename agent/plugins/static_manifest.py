@@ -93,12 +93,13 @@ def load_static_plugin_manifest(plugin_root: Path) -> StaticPluginManifest:
         indexed = lookup_distribution_manifest_entry(root)
         if indexed is not None:
             return indexed.manifest
-    # 2. 身份与 requirements 都来自固定代码制品，不读取数据复制策略。
-    name, version, api_version = load_plugin_identity(root)
+    # 2. 身份与 requirements 都来自固定代码制品，不读取数据复制策略；plugin.py 只读一次。
+    plugin_py, source = _read_plugin_source(root)
+    name, version, api_version = _parse_plugin_identity(plugin_py, source)
     python = _python_runtimes(root)
-    entrypoints = _plugin_entrypoints(root / "plugin.py")
-    ingress_guard = _plugin_ingress_guard(root / "plugin.py")
-    images = _plugin_images(root / "plugin.py")
+    entrypoints = _parse_plugin_entrypoints(plugin_py, source)
+    ingress_guard = _parse_plugin_ingress_guard(plugin_py, source)
+    images = _parse_plugin_images(plugin_py, source)
     identity: dict[str, object] = {
         "name": name,
         "version": version,
@@ -367,10 +368,23 @@ def write_distribution_manifest_index(distribution: Path) -> dict[str, object]:
     return document
 
 
+def _top_level_declarations(tree: ast.Module, field_name: str) -> list[ast.expr | None]:
+    declarations: list[ast.expr | None] = []
+    for statement in tree.body:
+        if isinstance(statement, ast.Assign):
+            if not any(isinstance(target, ast.Name) and target.id == field_name for target in statement.targets):
+                continue
+            if len(statement.targets) != 1:
+                raise PluginSourceContentError(f"{field_name} 必须单独声明")
+            declarations.append(statement.value)
+        elif isinstance(statement, ast.AnnAssign) and isinstance(statement.target, ast.Name) and statement.target.id == field_name:
+            declarations.append(statement.value)
+    return declarations
+
+
 # 入口守卫插件被选中即要求守卫在场；声明必须是顶层字面 True，发现阶段不执行插件。
-def _plugin_ingress_guard(path: Path) -> bool:
+def _parse_plugin_ingress_guard(path: Path, source: str) -> bool:
     """按源码内容缓存守卫声明，和身份、命令入口共用事实缓存。"""
-    source = path.read_text(encoding="utf-8")
     cached = _read_fact("ingress_guard", source)
     if isinstance(cached, bool):
         return cached
@@ -389,9 +403,8 @@ def _plugin_ingress_guard(path: Path) -> bool:
 
 
 # 镜像声明只接受顶层字面量字符串元组，供安装侧在不执行插件的前提下预拉镜像。
-def _plugin_images(path: Path) -> tuple[str, ...]:
+def _parse_plugin_images(path: Path, source: str) -> tuple[str, ...]:
     """按源码内容缓存镜像声明，和身份、命令入口共用事实缓存。"""
-    source = path.read_text(encoding="utf-8")
     cached = _read_fact("images", source)
     if isinstance(cached, list) and all(isinstance(item, str) for item in cast(list[object], cached)):
         return tuple(cast(list[str], cached))
@@ -401,17 +414,7 @@ def _plugin_images(path: Path) -> tuple[str, ...]:
 
 
 def _parse_images_tree(path: Path, source: str) -> tuple[str, ...]:
-    tree = _parse_source_tree(path, source)
-    declarations: list[ast.expr | None] = []
-    for statement in tree.body:
-        if isinstance(statement, ast.Assign):
-            if not any(isinstance(target, ast.Name) and target.id == "images" for target in statement.targets):
-                continue
-            if len(statement.targets) != 1:
-                raise PluginSourceContentError("images 必须单独声明")
-            declarations.append(statement.value)
-        elif isinstance(statement, ast.AnnAssign) and isinstance(statement.target, ast.Name) and statement.target.id == "images":
-            declarations.append(statement.value)
+    declarations = _top_level_declarations(_parse_source_tree(path, source), "images")
     if not declarations:
         return ()
     declaration = declarations[0]
@@ -427,11 +430,6 @@ def _parse_images_tree(path: Path, source: str) -> tuple[str, ...]:
     return tuple(images)
 
 
-def _plugin_entrypoints(path: Path) -> tuple[tuple[str, str], ...]:
-    """只接受字面命令到模块函数的映射，发现阶段不执行插件入口。"""
-    return _parse_plugin_entrypoints(path, path.read_text(encoding="utf-8"))
-
-
 @lru_cache(maxsize=128)
 def _parse_plugin_entrypoints(path: Path, source: str) -> tuple[tuple[str, str], ...]:
     cached = _cached_entrypoints(_read_fact("entrypoints", source))
@@ -443,17 +441,7 @@ def _parse_plugin_entrypoints(path: Path, source: str) -> tuple[tuple[str, str],
 
 
 def _parse_entrypoint_tree(path: Path, source: str) -> tuple[tuple[str, str], ...]:
-    tree = _parse_source_tree(path, source)
-    declarations: list[ast.expr | None] = []
-    for statement in tree.body:
-        if isinstance(statement, ast.Assign):
-            if not any(isinstance(target, ast.Name) and target.id == "entrypoints" for target in statement.targets):
-                continue
-            if len(statement.targets) != 1:
-                raise PluginSourceContentError("entrypoints 必须单独声明")
-            declarations.append(statement.value)
-        elif isinstance(statement, ast.AnnAssign) and isinstance(statement.target, ast.Name) and statement.target.id == "entrypoints":
-            declarations.append(statement.value)
+    declarations = _top_level_declarations(_parse_source_tree(path, source), "entrypoints")
     if not declarations:
         return ()
     if len(declarations) != 1 or not isinstance(declarations[0], ast.Dict):
@@ -589,16 +577,20 @@ def check_entrypoints(value: object) -> tuple[tuple[str, str], ...]:
     return tuple(sorted(entries))
 
 
-def load_plugin_identity(plugin_root: Path) -> tuple[str, str, int]:
-    """只读取三个顶层字面量身份，不执行模块或解释其他声明。"""
-    # 1. plugin.py 是唯一身份来源，链接和缺失入口不能参与安装。
+def _read_plugin_source(plugin_root: Path) -> tuple[Path, str]:
+    """plugin.py 是唯一身份来源，链接和缺失入口不能参与安装。"""
     path = plugin_root / "plugin.py"
     if path.is_symlink() or not path.is_file():
         raise ValueError(f"插件 plugin.py 必须是普通文件: {path}")
     try:
-        source = path.read_text(encoding="utf-8")
+        return path, path.read_text(encoding="utf-8")
     except UnicodeError as error:
         raise PluginSourceContentError(f"插件身份源码无法解码: {path}") from error
+
+
+def load_plugin_identity(plugin_root: Path) -> tuple[str, str, int]:
+    """只读取三个顶层字面量身份，不执行模块或解释其他声明。"""
+    path, source = _read_plugin_source(plugin_root)
     return _parse_plugin_identity(path, source)
 
 
