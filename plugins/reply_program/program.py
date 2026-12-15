@@ -225,7 +225,7 @@ async def run_reply(
             check()
             mark("materials.end")
             return {**result, "system_prompt": "\n\n".join(
-                part for part in (cast(str, result["system_prompt"]), *view.prompts, *prompt_hints, menu.system_prompt) if part
+                part for part in (cast(str, result["system_prompt"]), *view.prompts, menu.system_prompt, *prompt_hints) if part
             )}
 
         async def reduce(
