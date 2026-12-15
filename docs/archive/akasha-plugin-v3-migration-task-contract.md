@@ -5,7 +5,7 @@
 - 状态：implementation candidate
 - 日期：2026-08-17
 - 关联条款：PLG-001～PLG-004、PLG-008～PLG-010、PLG-014、MEM-009～MEM-010
-- 上游：[Akasha 在线与重放](akasha-v2-runtime-migration.md)、[被动回复 seam](plugin-v3-passive-response-seams-task-contract.md)、[0076](../decisions/0076-android-shell-retires-legacy-mobile-stack.md)、[持久化状态地图](persistence-state-map.md)
+- 上游：[Akasha 在线与重放](../design/akasha-v2-runtime-migration.md)、[被动回复 seam](plugin-v3-passive-response-seams-task-contract.md)、[0076](../decisions/0076-android-shell-retires-legacy-mobile-stack.md)、[持久化状态地图](../design/persistence-state-map.md)
 
 ## 1. 目标
 

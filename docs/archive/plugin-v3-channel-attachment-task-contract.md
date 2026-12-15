@@ -2,12 +2,12 @@
 
 > 2026-09-09：本文历史执行状态 unknown/UNKNOWN/uncertain 已被 [0063](../decisions/0063-execution-failures-have-terminal-results.md) 的明确失败终态和收尾规则取代；其他合同不变。
 
-> 2026-09-28：旧 Mobile 附件协议、`mobile.db` writer 与跨库导入路径已按 [0076](../decisions/0076-android-shell-retires-legacy-mobile-stack.md) 退役。下文只描述当前 Core artifact 与 Web/其他渠道边界；既有旧库属于[状态地图](persistence-state-map.md)的恢复清单，不是新写入目标。
+> 2026-09-28：旧 Mobile 附件协议、`mobile.db` writer 与跨库导入路径已按 [0076](../decisions/0076-android-shell-retires-legacy-mobile-stack.md) 退役。下文只描述当前 Core artifact 与 Web/其他渠道边界；既有旧库属于[状态地图](../design/persistence-state-map.md)的恢复清单，不是新写入目标。
 
 
 本文定义 C23：为 v3 Channel、Core built-in channel 与 Session message 提供唯一附件事实。
 它是 [Channel capability 合同](plugin-v3-channel-capability-task-contract.md) 从 text-only 进入能力等价的前置，
-也是 [持久化状态地图](persistence-state-map.md) 中 `uploads/` 禁止自动清理规则的可执行补充。
+也是 [持久化状态地图](../design/persistence-state-map.md) 中 `uploads/` 禁止自动清理规则的可执行补充。
 
 ## 1. 目标与边界
 

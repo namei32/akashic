@@ -1,6 +1,6 @@
 # Computer 插件与 Workload 原子能力任务合同
 
-> 显示传输勘误：本栈的默认人工显示改为 [0088](../decisions/0088-computer-streams-h264-over-dashboard-websocket.md) 的 H.264 WebSocket，接入与验收见 [显示设计](computer-h264-display.md)。下文 RFB/noVNC 是原实现的历史基线；同一 display/profile、generation 与输入语义约束继续适用。
+> 显示传输勘误：本栈的默认人工显示改为 [0088](../decisions/0088-computer-streams-h264-over-dashboard-websocket.md) 的 H.264 WebSocket，接入与验收见 [显示设计](../design/computer-h264-display.md)。下文 RFB/noVNC 是原实现的历史基线；同一 display/profile、generation 与输入语义约束继续适用。
 
 - 状态：implemented / verified
 - 日期：2026-08-31
@@ -425,7 +425,7 @@ OpenCLI daemon、extension 和 connectivity 可用。登录态是各站自己的
 
 Agent 使用 `computer` 执行持久 JavaScript，通过 `browser` 读取页面结构和操作元素，通过
 `sky` 完成桌面输入和截图。调用身份、取消、标签归属和 Turn 收尾见
-[驱动源码迁移](computer-driver-source-migration.md)。原四个 MCP 工具已移除。
+[驱动源码迁移](../design/computer-driver-source-migration.md)。原四个 MCP 工具已移除。
 截图结果在同一次工具回执中成为图片附件，模型可直接查看；绝对路径同时保留供后续使用。
 Computer MCP 仍原子写入 plugin-data 下的截图缓存，每次只保留最近 32 张。Computer 工具
 通过 Ledger 的窄导入接口保存独立的持久附件；同一调用超过 32 张也使用原图字节，不依赖

@@ -9,7 +9,7 @@
 
 ## 1. 目标
 
-本文记录最初的过渡设计。当前合同见[插件 V3 能力手册](plugin-v3-capabilities.md)：领域
+本文记录最初的过渡设计。当前合同见[插件 V3 能力手册](../design/plugin-v3-capabilities.md)：领域
 owner 直接发布 request/generation-bound `ObserveEventKey`，`EventBus.fanout()` 不再按 payload
 类型猜测并桥接到插件组合树。Core 不复制领域 DTO，也不替插件拥有数据状态。
 

@@ -32,6 +32,7 @@
 | [design/](design/) | 问题级调用链、迁移、失败与验收；先看状态和勘误 |
 | [writing-rules.md](writing-rules.md) | 文档如何维护；改文档时读取 |
 | [templates/](templates/) | 复杂任务与交接按需使用，不是每次必填表 |
+| [archive/](archive/) | 已完工的历史单次任务合同，仅备查背景，默认无需读取 |
 
 ## 3. 按行为选择阅读路径
 
@@ -48,7 +49,7 @@
 | 会话标题、自动命名和手动改名 | SES-012 → [0087](decisions/0087-session-title-override.md)、[0101](decisions/0101-first-message-session-title.md) | extra 仓库 `plugins/session_title/`、`plugins/ledger/log.py` |
 | 元数据与旧执行恢复 | SES-009 → [0060](decisions/0060-message-plugin-metadata.md)、[0061](decisions/0061-archive-stopped-legacy-executions.md) | `plugins/ledger/contract.py`、`agent/migrations/` |
 | Akasha、Project scope、学习与重建 | MEM、SES-010 → [0073](decisions/0073-session-scope-routes-akasha-graphs.md)、[在线与重放](design/akasha-v2-runtime-migration.md)、[成本优化](design/akasha-memory-cost.md) | extra 仓库 `plugins/akasha/`、extra 仓库 `plugins/projects/` |
-| Markdown 记忆与 consolidation | MEM → [0052](decisions/0052-compaction-and-markdown-memory-are-ordinary-plugins.md)、[0116 超额剪枝](decisions/0116-markdown-budget-pruning.md)、[插件化设计](design/compaction-markdown-memory-plugin-task-contract.md) | extra 仓库 `plugins/markdown_memory/`、`plugins/compaction/` |
+| Markdown 记忆与 consolidation | MEM → [0052](decisions/0052-compaction-and-markdown-memory-are-ordinary-plugins.md)、[0116 超额剪枝](decisions/0116-markdown-budget-pruning.md)、[插件化设计](archive/compaction-markdown-memory-plugin-task-contract.md) | extra 仓库 `plugins/markdown_memory/`、`plugins/compaction/` |
 | Default Memory 与三层记忆检索 | MEM → [0171 三层架构与关闭默认 HyDE](decisions/0171-default-memory-three-tier-and-hyde-cutoff.md) | `plugins/default_memory/` |
 | 插件安装、卸载、热更新、generation | PLG → [0072](decisions/0072-single-graph-local-plugin-updates.md)、[单图设计](design/issue-750-plugin-publication-simplification.md) | `agent/plugins/`、`agent/plugin_composition/` |
 | 能力、owner、Core 与插件边界 | PLG、CAP → [0065](decisions/0065-plugin-boundary-checks-do-not-grant-core-ownership.md)、[能力手册](design/plugin-v3-capabilities.md)、[Issue 766](design/issue-766-orthogonal-capabilities.md)、[0102 插件服务与合同](decisions/0102-plugin-owned-services-and-public-contracts.md)、[0104 公共编码](decisions/0104-public-codecs-without-ui-runtime.md) | 各插件 `plugins/<name>/contract.py`、`agent/plugin_composition/`、`plugin_boundary.toml` |
@@ -63,7 +64,7 @@
 | 启动、停止、自重启 | RUN-001～RUN-004 → [Supervisor 设计](design/linux-supervisor-safe-self-restart.md)、[产品启动](design/product-startup.md) | `main.py`、`agent/supervisor.py`、`agent/restart.py` |
 | Project 目录、Session cwd、AGENTS | SES-011、SH-004、CTX-009 → [0085](decisions/0085-project-default-and-session-working-directory.md)、[目录设计](design/project-working-directory.md) | extra 仓库 `plugins/projects/`、`plugins/working_directory/`、`plugins/ledger/contract.py` |
 | Shell、PTY、进程续接 | SH → [0014](decisions/0014-shell-uses-unified-execution.md)、[Shell 设计](design/unified-shell-execution.md) | `plugins/shell/`、`plugins/host_execution/process_runtime.py` |
-| 容器、Host Bridge、Computer | RUN-013～RUN-016、PLG-017 → [0084](decisions/0084-computer-keeps-identity-without-an-idle-desktop.md)、[0088](decisions/0088-computer-streams-h264-over-dashboard-websocket.md) → [0092](decisions/0092-computer-viewing-and-control.md) → [0123](decisions/0123-computer-is-one-browser.md)、[一个浏览器](design/computer-one-browser.md) → [显示验收](design/computer-h264-display.md)、[0075](decisions/0075-host-bridge-runtime-recovery.md)、[Bridge 协议](design/host-bridge-protocol-v2.md)、[低延迟传输](decisions/0098-host-bridge-reuses-protobuf-socket.md)、[Computer 合同](design/computer-plugin-workload-task-contract.md) | `docker/`、`agent/plugin_composition/`、正式 Controller |
+| 容器、Host Bridge、Computer | RUN-013～RUN-016、PLG-017 → [0084](decisions/0084-computer-keeps-identity-without-an-idle-desktop.md)、[0088](decisions/0088-computer-streams-h264-over-dashboard-websocket.md) → [0092](decisions/0092-computer-viewing-and-control.md) → [0123](decisions/0123-computer-is-one-browser.md)、[一个浏览器](design/computer-one-browser.md) → [显示验收](design/computer-h264-display.md)、[0075](decisions/0075-host-bridge-runtime-recovery.md)、[Bridge 协议](design/host-bridge-protocol-v2.md)、[低延迟传输](decisions/0098-host-bridge-reuses-protobuf-socket.md)、[Computer 合同](archive/computer-plugin-workload-task-contract.md) | `docker/`、`agent/plugin_composition/`、正式 Controller |
 | 部署、升级、备份、恢复 | MIG、BAK → [0082](decisions/0082-distribution-owned-plugin-composition.md)、[0091](decisions/0091-shell-self-deployment.md)、[部署手册](design/operator-deployment.md)、[hua-home 事实入口](design/hua-home-plugin-runtime-source-of-truth.md) | `scripts/install-akashic.sh`、`scripts/akashic_release/` |
 | Workspace、配置、迁移与数据清理 | STA、WSP、MIG → [状态地图](design/persistence-state-map.md)、[0066](decisions/0066-yoyo-current-baseline.md)、[Yoyo 手册](design/git-migration-authoring.md)、[宿主清理与 VACUUM](design/wave3-host-cleanup-and-vacuum.md) | 相应状态 owner、`migrations/`、`bootstrap/init_workspace.py`、`scripts/maintain_sqlite_vacuum.py` |
 | 事件循环、执行资源与阻塞 | ERR、RUN → [执行边界](design/event-loop-isolation.md)、[0103 进程生命周期](decisions/0103-processes-follow-provider-lifetime.md) | 实际 owner 的调用路径与运行证据 |
