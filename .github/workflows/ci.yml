@@ -38,12 +38,14 @@ jobs:
           prune-cache: false
           cache-dependency-glob: |
             requirements*.txt
+            docker/host-runtime/requirements.lock
             sdk/python/pyproject.toml
 
       - name: Install Python dependencies
         run: |
           uv venv .venv --seed --python 3.12
-          uv pip install --python .venv -r requirements-dev.txt -e sdk/python
+          awk '/^[A-Za-z0-9_.-]+==/ {print $1}' docker/host-runtime/requirements.lock > "$RUNNER_TEMP/lock-constraints.txt"
+          uv pip install --python .venv -c "$RUNNER_TEMP/lock-constraints.txt" -r requirements-dev.txt -e sdk/python
           echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
 
       - name: Check Host Bridge generated protocol
@@ -124,12 +126,14 @@ jobs:
           prune-cache: false
           cache-dependency-glob: |
             requirements*.txt
+            docker/host-runtime/requirements.lock
             sdk/python/pyproject.toml
 
       - name: Build frontend and load plugin web modules
         run: |
           uv venv .venv --seed --python 3.12
-          uv pip install --python .venv -r requirements.txt -e sdk/python
+          awk '/^[A-Za-z0-9_.-]+==/ {print $1}' docker/host-runtime/requirements.lock > "$RUNNER_TEMP/lock-constraints.txt"
+          uv pip install --python .venv -c "$RUNNER_TEMP/lock-constraints.txt" -r requirements.txt -e sdk/python
           npm run build
           .venv/bin/python - <<'PY'
           from pathlib import Path
@@ -207,12 +211,14 @@ jobs:
           prune-cache: false
           cache-dependency-glob: |
             requirements*.txt
+            docker/host-runtime/requirements.lock
             sdk/python/pyproject.toml
 
       - name: Install Python deps and build frontend
         run: |
           uv venv .venv --seed --python 3.12
-          uv pip install --python .venv -r requirements-dev.txt -e sdk/python
+          awk '/^[A-Za-z0-9_.-]+==/ {print $1}' docker/host-runtime/requirements.lock > "$RUNNER_TEMP/lock-constraints.txt"
+          uv pip install --python .venv -c "$RUNNER_TEMP/lock-constraints.txt" -r requirements-dev.txt -e sdk/python
           npm run build
 
       - name: Verify web_auth, onboarding and plugin_settings in Chrome
