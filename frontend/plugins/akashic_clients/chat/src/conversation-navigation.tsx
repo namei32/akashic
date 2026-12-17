@@ -1,4 +1,5 @@
-import { ChevronRight, PenLine, Pin, Trash2 } from "lucide-react";
+import { ChevronRight, Copy, PenLine, Pin, Trash2 } from "lucide-react";
+import { copyText } from "./copy-text";
 import { Fragment, memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import "./conversation-navigation.css";
 import { SessionStatusMark, type SessionStatus } from "./session-status-mark";
@@ -232,6 +233,8 @@ export const ConversationSessionRow = memo(function ConversationSessionRow({ ses
   const [renameValue, setRenameValue] = useState("");
   const [renameBusy, setRenameBusy] = useState(false);
   const [deleteBusy, setDeleteBusy] = useState(false);
+  const [copyStatus, setCopyStatus] = useState("");
+  const copyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const armTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const renameInputRef = useRef<HTMLInputElement>(null);
   const renameCancelledRef = useRef(false);
@@ -243,6 +246,7 @@ export const ConversationSessionRow = memo(function ConversationSessionRow({ ses
   );
   useEffect(() => () => {
     if (armTimer.current !== null) clearTimeout(armTimer.current);
+    if (copyTimer.current !== null) clearTimeout(copyTimer.current);
   }, []);
 
   const startRename = () => {
@@ -328,7 +332,25 @@ export const ConversationSessionRow = memo(function ConversationSessionRow({ ses
       void fire();
     },
   }] : [];
-  const rowActions = [...renameAction, ...(resolvedActions ?? []), ...deleteAction];
+  const showCopyStatus = (status: string) => {
+    if (copyTimer.current !== null) clearTimeout(copyTimer.current);
+    setCopyStatus(status);
+    copyTimer.current = setTimeout(() => {
+      copyTimer.current = null;
+      setCopyStatus("");
+    }, 2500);
+  };
+  const copyAction: NavigationRowAction[] = session.unavailable ? [] : [{
+    label: "复制会话 ID",
+    icon: <Copy size={18} aria-hidden="true" />,
+    onSelect: () => {
+      void copyText(session.id).then(
+        () => showCopyStatus("已复制 ID"),
+        () => showCopyStatus("复制失败"),
+      );
+    },
+  }];
+  const rowActions = [...renameAction, ...(resolvedActions ?? []), ...copyAction, ...deleteAction];
 
   const body = renaming ? <div
     className={`conversation-session editing ${session.active ? "active" : ""}`}
@@ -404,7 +426,7 @@ export const ConversationSessionRow = memo(function ConversationSessionRow({ ses
       <span className="conversation-session__copy">
         <span className="conversation-session__title">
           <strong><MarqueeText>{session.title}</MarqueeText></strong>
-          {deleteBusy ? <span className="session-write-status" role="status">正在删除…</span> : null}
+          {deleteBusy || copyStatus ? <span className="session-write-status" role="status">{deleteBusy ? "正在删除…" : copyStatus}</span> : null}
         </span>
         <small><MarqueeText still>{session.preview}</MarqueeText></small>
       </span>
