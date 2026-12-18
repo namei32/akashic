@@ -63,6 +63,8 @@ class SummaryCapacityError(SummaryError):
 EXCERPT_CHARS = (4000, 1000, 200)
 # 本地估算放得下而 provider 仍拒绝时的裁剪次数。
 MAX_SUMMARY_TRIMS = 4
+# 摘要目标是软约束。给完整收尾留余量，避免省略上限时被服务端默认的 8K 截断。
+SUMMARY_MAX_OUTPUT_TOKENS = 32_768
 # 摘要挡在回合前，上游要求的单次等待超过它就结束本次摘要，不把回合挂在退避上。
 SUMMARY_MAX_RETRY_WAIT = 300.0
 # 阻断回合的摘要：每个模型的裁剪和重试共用这份物理尝试额度，一次压缩还共用下面的总期限。
@@ -242,18 +244,19 @@ def summary_groups(groups: tuple[tuple[Message, ...], ...],
 
 def _request(model: BoundChatModel, summary: str, groups: Sequence[tuple[Message, ...]],
              limit: int, excerpt: int) -> ModelRequest:
-    text = PROMPT + f"摘要正文不超过约 {limit:,} tokens。\n"
+    capabilities = model.descriptor.capabilities
+    window = capabilities.context_window
+    if window is None:
+        raise SummaryError("摘要模型缺少已确认的 context_window")
+    output_cap = min(SUMMARY_MAX_OUTPUT_TOKENS, capabilities.max_output_tokens or SUMMARY_MAX_OUTPUT_TOKENS)
+    text = PROMPT + f"摘要正文不超过约 {min(limit, output_cap):,} tokens。\n"
     text += "\n[Previous summary]\n" + summary + "\n[Source messages]\n"
     text += source_text(tuple(message for group in groups for message in group), excerpt=excerpt)
     rows = ({"role": "user", "content": text},)
-    window = model.descriptor.capabilities.context_window
-    if window is None:
-        raise SummaryError("摘要模型缺少已确认的 context_window")
     estimated = model.estimate_context_tokens(rows)
     if estimated > int(window * 0.74):
         raise SummaryError("单个摘要请求超出模型软水位")
-    # 复用 provider 默认输出长度，不以旧摘要上限截断长任务资料。
-    return ModelRequest(rows, max_output_tokens=0, disable_reasoning=True)
+    return ModelRequest(rows, max_output_tokens=min(output_cap, window - estimated), disable_reasoning=True)
 
 
 def _fits(model: BoundChatModel, summary: str, groups: Sequence[tuple[Message, ...]],
