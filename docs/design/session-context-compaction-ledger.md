@@ -179,9 +179,10 @@ configured default 模型。两者都失败、正文为空/格式错误或 summa
 边界时，业务调用明确阻断。summary provider request 使用 `tools=[]`、
 `disable_thinking=True`，不递归进入 business-call Gate；它仍使用自身的硬输入边界并把
 实际 runtime/model/usage 写进 checkpoint/receipt。
-摘要请求使用 `max_output_tokens=0`，由 provider 默认策略决定输出长度，不再设置 8192
-或从模型能力复制输出上限；主模型、fallback 和分块摘要使用同一规则。摘要输入容量
-校验、完整单元分块以及超窗后的错误语义保持不变。
+摘要请求按 RUN-006 使用独立的输出预算。主选和回退模型分别取 32,768 tokens、模型已知的
+最大输出量、扣除估算输入后的剩余窗口三者中的最小值。提示词仍要求更短的目标长度，
+为模型完整收尾留出余量。这样可避免非思考模式的默认 8K 输出截断长摘要。
+返回 `length` 时仍拒绝写入不完整的摘要，沿用原有回退规则。主聊天的输出设置保持不变。
 
 ## 6. Markdown exact source plan
 
