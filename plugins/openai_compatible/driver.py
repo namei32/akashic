@@ -126,10 +126,11 @@ class _BoundChat:
         self._http = http
         self._message_sizes: dict[int, tuple[Mapping[str, Any], int, int]] = {}
         self._message_size_totals: tuple[tuple[int, ...], int, int] | None = None
-        self._tool_size: tuple[object, int] | None = None
+        self._tool_size: tuple[object, object, int] | None = None
         # 原冻结行只编译一次；图片发射位置仍由本轮工具配对决定。
         self._chat_rows: dict[int, _ChatRow] = {}
         self._tools_json: tuple[object, bytes] | None = None
+        self._system_json: tuple[tuple[str, ...], bytes] | None = None
 
     @property
     def max_tool_schemas(self) -> int | None:
@@ -194,7 +195,14 @@ class _BoundChat:
         if index == 0 and system_prompt:
             system_contents.append(system_prompt)
         if system_contents:
-            parts.append(_json_dumps_bytes({"role": "system", "content": "\n\n".join(system_contents)}))
+            system_key = tuple(system_contents)
+            saved_sys = self._system_json
+            if saved_sys is not None and saved_sys[0] == system_key:
+                parts.append(saved_sys[1])
+            else:
+                encoded_sys = _json_dumps_bytes({"role": "system", "content": "\n\n".join(system_contents)})
+                self._system_json = (system_key, encoded_sys)
+                parts.append(encoded_sys)
         elif index == len(messages):
             index = 0
 
@@ -239,13 +247,19 @@ class _BoundChat:
         tools: Sequence[Mapping[str, Any]] = (),
     ) -> int:
         """固定 schema 只编码一次；消息仍按原公式合计后取整。"""
-        frozen_tools = freeze_json(tools)
-        saved = self._tool_size
-        if saved is not None and saved[0] is frozen_tools:
-            chars = saved[1]
+        if not tools:
+            chars = 2
         else:
-            chars = len(json.dumps(frozen_tools, ensure_ascii=False, separators=(",", ":"), default=dict))
-            self._tool_size = (frozen_tools, chars)
+            saved = self._tool_size
+            if saved is not None and saved[0] is tools:
+                chars = saved[2]
+            else:
+                frozen_tools = freeze_json(tools)
+                if saved is not None and saved[1] is frozen_tools:
+                    chars = saved[2]
+                else:
+                    chars = len(json.dumps(frozen_tools, ensure_ascii=False, separators=(",", ":"), default=dict))
+                self._tool_size = (tools, frozen_tools, chars)
         return max(1, chars // 3 + self.estimate_appended_message_tokens(messages))
 
     def estimate_appended_message_tokens(
