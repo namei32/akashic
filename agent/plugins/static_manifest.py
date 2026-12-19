@@ -19,6 +19,7 @@ from pathlib import Path, PurePosixPath
 from typing import cast
 
 from agent.plugins.manifest import plugins_root
+from agent.plugins.source_revision import source_revisions
 
 _NAME = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
 _VERSION = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
@@ -318,8 +319,6 @@ def lookup_distribution_manifest_entry(plugin_root: Path) -> DistributionManifes
 
 def write_distribution_manifest_index(distribution: Path) -> dict[str, object]:
     """为发行版 sources/ 生成与 distribution.json SHA-256 绑定的只读索引文件。"""
-    from agent.plugins.input_preparation import source_revisions
-
     dist = distribution.expanduser().resolve(strict=True)
     report_path, sources_dir = dist / "distribution.json", dist / "sources"
     if report_path.is_symlink() or not report_path.is_file() or sources_dir.is_symlink() or not sources_dir.is_dir():
