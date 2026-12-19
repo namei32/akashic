@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Awaitable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Literal
 from uuid import uuid4
@@ -40,7 +41,26 @@ class Queries:
         self.store, self.scopes, self.models, self.vectors = store, scopes, models, vectors
         self.max_chars, self.strategy, self.config = max_chars, strategy, config
         self.model_id, self.hyde_enabled, self.hyde_timeout = model_id, hyde_enabled, hyde_timeout
-        self.lock = asyncio.Lock()
+        self._locks: dict[str, tuple[asyncio.Lock, int]] = {}
+
+    @asynccontextmanager
+    async def _key_lock(self, key: str) -> AsyncIterator[None]:
+        entry = self._locks.get(key)
+        if entry is None:
+            lock = asyncio.Lock()
+            self._locks[key] = (lock, 1)
+        else:
+            lock, waiters = entry
+            self._locks[key] = (lock, waiters + 1)
+        try:
+            async with lock:
+                yield
+        finally:
+            current, waiters = self._locks[key]
+            if waiters <= 1:
+                del self._locks[key]
+            else:
+                self._locks[key] = (current, waiters - 1)
 
     async def _hypothesis(self, key: str, query: str, style: str) -> tuple[str, bool]:
         identity = "hypothesis:" + digest([key, style])
@@ -82,7 +102,7 @@ class Queries:
         if intent != "context" or memory_kind is not None or time_filter:
             args.extend([intent, memory_kind, time_filter, timestamp])
         fingerprint = digest(args)
-        async with self.lock:
+        async with self._key_lock(key):
             old = await run_io(self.store.receipt, key, fingerprint)
             if old is not None:
                 # Legacy context receipts did not fingerprint their clock. Keep
@@ -117,6 +137,13 @@ class Queries:
                     if any(failed for _, failed in answers):
                         degraded.append("部分 HyDE 查询不可用，保留原始问题检索")
                 queries = list(dict.fromkeys([query, *hypotheses]))
+                if len(queries) > 1:
+                    try:
+                        vectors.extend(await asyncio.wait_for(self.vectors(queries), timeout=8))
+                        queries = []
+                    except (RuntimeError, TimeoutError) as error:
+                        if not isinstance(error, TimeoutError) and not ModelError.matches(error):
+                            raise
                 for text in queries:
                     try:
                         vectors.append((await asyncio.wait_for(self.vectors([text]), timeout=8))[0])

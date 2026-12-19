@@ -36,6 +36,7 @@ CREATE TABLE origins (
  source_key TEXT NOT NULL, item_index INTEGER NOT NULL, memory_id TEXT NOT NULL,
  evidence_ids TEXT NOT NULL, PRIMARY KEY(source_key,item_index)
 );
+CREATE INDEX origins_memory ON origins(memory_id);
 CREATE TABLE changes (
  event_key TEXT PRIMARY KEY, memory_id TEXT NOT NULL, action TEXT NOT NULL,
  reason TEXT NOT NULL, evidence TEXT NOT NULL
@@ -238,6 +239,11 @@ class Store:
                            "PRIMARY KEY(graph,message_id))")
                 db.execute("UPDATE metadata SET value='4' WHERE key='schema'")
                 db.commit()
+            indexes = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+            if "origins_memory" not in indexes:
+                db.execute("BEGIN IMMEDIATE")
+                db.execute("CREATE INDEX IF NOT EXISTS origins_memory ON origins(memory_id)")
+                db.commit()
 
     @contextmanager
     def connection(self, *, create: bool = False, write: bool = False) -> Iterator[sqlite3.Connection]:
@@ -317,6 +323,20 @@ class Store:
         with self.connection() as db:
             return frozenset(row[0] for row in db.execute("SELECT message_id FROM source_retractions"))
 
+    def _project_with_origins(
+        self, item: Memory, removed: set[str], origins: Sequence[tuple[object, object]],
+    ) -> Memory:
+        if item.status != "active" or not removed:
+            return item
+        for evidence_raw, source_raw in origins:
+            if source_raw is None:
+                raise ValueError("Memory origin has no learning source")
+            refs = self._references(cast(str, evidence_raw))
+            context = self._source_users(cast(str, source_raw))
+            if not (set(refs) | set(context)) & removed:
+                return replace(item, fact=item.fact.model_copy(update={"evidence_ids": refs}))
+        raise ValueError("Active memory has no surviving source evidence")
+
     def project(self, db: sqlite3.Connection, row: sqlite3.Row,
                 retracted: set[str] | None = None) -> Memory:
         """Read active facts with surviving evidence, retaining canonical rows."""
@@ -324,16 +344,11 @@ class Store:
         removed = self._retracted(db, item.graph) if retracted is None else retracted
         if item.status != "active" or not removed:
             return item
-        for origin in db.execute(
+        origins = db.execute(
             "SELECT o.evidence_ids,l.source FROM origins o LEFT JOIN learning l ON l.source_key=o.source_key "
-            "WHERE o.memory_id=? ORDER BY o.rowid", (item.id,)):
-            if origin[1] is None:
-                raise ValueError("Memory origin has no learning source")
-            refs = self._references(origin[0])
-            context = self._source_users(origin[1])
-            if not (set(refs) | set(context)) & removed:
-                return replace(item, fact=item.fact.model_copy(update={"evidence_ids": refs}))
-        raise ValueError("Active memory has no surviving source evidence")
+            "WHERE o.memory_id=? ORDER BY o.rowid", (item.id,),
+        ).fetchall()
+        return self._project_with_origins(item, removed, [(o[0], o[1]) for o in origins])
 
     def _check_writer_dv(self) -> tuple[bool, int | None]:
         if not self._pool.writer_lock.acquire(blocking=False):
@@ -356,7 +371,23 @@ class Store:
         removed = self._retracted(db, graph)
         dim_row = db.execute("SELECT value FROM metadata WHERE key='embedding_space'").fetchone()
         dimension = None if dim_row is None else int(json.loads(dim_row[0])[1])
-        pairs = [(self.project(db, row, removed), isinstance(row["embedding"], (bytes, bytearray, memoryview))) for row in rows]
+        origins_by_id: dict[str, list[tuple[object, object]]] = {}
+        if removed and rows:
+            for mem_id, ev_raw, src_raw in db.execute(
+                "SELECT o.memory_id,o.evidence_ids,l.source FROM origins o "
+                "INNER JOIN memory_items m ON m.id=o.memory_id "
+                "LEFT JOIN learning l ON l.source_key=o.source_key "
+                "WHERE m.graph=? AND m.status='active' ORDER BY o.rowid",
+                (graph,),
+            ):
+                origins_by_id.setdefault(cast(str, mem_id), []).append((ev_raw, src_raw))
+        pairs = [
+            (
+                self._project_with_origins(self.decode(row), removed, origins_by_id.get(row["id"], ())),
+                isinstance(row["embedding"], (bytes, bytearray, memoryview)),
+            )
+            for row in rows
+        ]
         db.rollback()
         if pairs and dimension is None:
             raise ValueError("Stored memories have no embedding space")
@@ -496,7 +527,7 @@ class Store:
         return Draft.model_validate_json(row[1])
 
     def stage(self, source: Source, draft: Draft, model: str) -> Draft:
-        with self.connection(write=True) as db:
+        with self._write_connection(invalidate_items=False) as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT digest,draft FROM learning WHERE source_key=?", (source.key,)).fetchone()
             if row is not None:

@@ -543,7 +543,17 @@ class WebChatChannel:
         try:
             async with aclosing(self._session_activity()) as frames:
                 async for frame in frames:
-                    await websocket.send_json({"type": "sessions.activity", **frame})
+                    if websocket.application_state != WebSocketState.CONNECTED:
+                        return
+                    try:
+                        await websocket.send_json({"type": "sessions.activity", **frame})
+                    except WebSocketDisconnect:
+                        return
+                    except RuntimeError:
+                        if (websocket.application_state != WebSocketState.CONNECTED
+                                or websocket.client_state != WebSocketState.CONNECTED):
+                            return
+                        raise
         except Exception:
             logger.exception("[web_chat] 会话活动订阅失败，侧栏状态停止更新")
             # 2. 尽力通知客户端清掉可能残留的运行中标记；连接已断开时发送失败可忽略。
