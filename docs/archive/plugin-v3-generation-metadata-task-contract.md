@@ -7,7 +7,7 @@
 - 实现基线：`6d6b0d97`
 - 精确实现：`2d9fb408`
 - 关联条款：PLG-001～PLG-004、PLG-008～PLG-010、PLG-014、TST-001～TST-008
-- 上游：[v3 production readiness checklist](plugin-v3-production-readiness-checklist.md)、[v3 data root 合同](plugin-data-root-task-contract.md)
+- 上游：[v3 production readiness checklist](../design/plugin-v3-production-readiness-checklist.md)、[v3 data root 合同](plugin-data-root-task-contract.md)
 
 ## 1. 目标与边界
 

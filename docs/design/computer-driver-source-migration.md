@@ -15,7 +15,7 @@ Desktop 驱动源码，尽可能保持原接口和可观察行为。原二进制
 
 `change_type: feature`，`semantic_delta: expanded driver API`。能力 owner 为 Computer 插件；
 consumer 为该插件工具与容器内调用者；`runtime_patch: false`。插件数据和容器生命周期遵循
-[现有合同](computer-plugin-workload-task-contract.md)。只允许改 `docker/computer`、
+[现有合同](../archive/computer-plugin-workload-task-contract.md)。只允许改 `docker/computer`、
 `plugins/computer`、相关 benchmark、验证和本文档入口。
 
 不修改正式 workspace、消息、profile、其他插件数据或用户 checkout。不发布、部署或迁移正式

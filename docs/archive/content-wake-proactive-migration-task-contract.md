@@ -9,7 +9,7 @@
 - 设计基线：`9586a931fda5d1266d0449e44bcd569d9103d6fa`
 - 总 owner：当前 Codex 主任务
 - 恢复点：`/mnt/data/coding/backups/akasic-agent-content-wake-design-20260823/origin-main-e89f75dd.bundle`
-- 关联设计：[Content / Wake 现有原子能力与第一阶段](content-wake-existing-atoms-first-stage.md)
+- 关联设计：[Content / Wake 现有原子能力与第一阶段](../design/content-wake-existing-atoms-first-stage.md)
 - 关联决策：[0039](../decisions/0039-react-core-atoms-keep-sources-unprivileged.md)、[0040](../decisions/0040-wake-duty-gate-lives-in-scoped-react.md)
 
 ## 用户信息查询扩展

@@ -5,7 +5,7 @@
 - 实现基线：`9eccccbfbf247ebc3f7e3ce6f1d7263fa3d7ddcf`
 - 关联条款：PLG-001～PLG-014
 - 关联决策：[0036](../decisions/0036-plugin-composition-keeps-promotion-owner.md)
-- 上游设计：[Cordis 插件迁移能力等价验收](cordis-plugin-capability-parity.md)、[事件与同步执行能力](plugin-event-executor-task-contract.md)
+- 上游设计：[Cordis 插件迁移能力等价验收](../design/cordis-plugin-capability-parity.md)、[事件与同步执行能力](plugin-event-executor-task-contract.md)
 
 ## 1. 目标与边界
 

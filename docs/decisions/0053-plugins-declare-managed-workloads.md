@@ -7,7 +7,7 @@
 - 状态：accepted / implemented
 - 日期：2026-08-31
 - 关联条款：RUN-016、PLG-017、WEBUI-008、WSP-006
-- 关联设计：[Computer 插件与 Workload 原子能力任务合同](../design/computer-plugin-workload-task-contract.md)
+- 关联设计：[Computer 插件与 Workload 原子能力任务合同](../archive/computer-plugin-workload-task-contract.md)
 
 ## 背景
 

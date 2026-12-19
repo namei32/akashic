@@ -68,6 +68,8 @@ plugins/**/.data/
 !/docs/refactor/**
 !/docs/templates/
 !/docs/templates/**
+!/docs/archive/
+!/docs/archive/**
 !/docs/spark/
 !/docs/spark/**
 /.pytest_artifacts/

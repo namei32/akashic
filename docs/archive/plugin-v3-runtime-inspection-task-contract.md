@@ -4,7 +4,7 @@
 - 日期：2026-08-16
 - 实现基线：`2d9fb408`
 - 关联条款：PLG-008～PLG-010、PLG-014、CTRL-003、MOB-006、TST-001～TST-008
-- 上游：[v3 production readiness checklist](plugin-v3-production-readiness-checklist.md)、[Health/Incident 合同](plugin-composition-health-incident-task-contract.md)
+- 上游：[v3 production readiness checklist](../design/plugin-v3-production-readiness-checklist.md)、[Health/Incident 合同](plugin-composition-health-incident-task-contract.md)
 
 ## 1. 目标与边界
 
