@@ -186,6 +186,47 @@ def set_input_ref(conn: sqlite3.Connection, *, update_id: str, input_ref: str) -
     )
 
 
+def record_error(conn: sqlite3.Connection, *, update_id: str, error: str, now: str) -> None:
+    """保存实际失败原因，不把诊断写入伪装成发布或回退。"""
+    changed = conn.execute(
+        "UPDATE plugin_updates SET error=?,updated_at=? WHERE update_id=?",
+        (error, now, update_id),
+    )
+    if changed.rowcount != 1:
+        raise KeyError(f"插件更新不存在: {update_id}")
+
+
+def require_contract_restart(conn: sqlite3.Connection, *, update_id: str) -> None:
+    """安装已提交且输入固定后记录重启要求，不改变安装恢复 phase。"""
+    changed = conn.execute(
+        "INSERT INTO plugin_contract_restarts(update_id) SELECT update_id FROM plugin_updates "
+        "WHERE update_id=? AND phase='committed' AND input_ref IS NOT NULL",
+        (update_id,),
+    )
+    if changed.rowcount != 1:
+        raise RuntimeError("合同重启要求需要已提交的安装与固定输入")
+
+
+def commit_offline(conn: sqlite3.Connection, *, update_id: str, now: str) -> None:
+    """离线安装没有 runtime reload；安装 owner 核验完成后提交恢复点。"""
+    changed = conn.execute(
+        "UPDATE plugin_updates SET phase='committed',updated_at=? WHERE update_id=? AND phase='armed' AND reload_tx_id IS NULL",
+        (now, update_id),
+    )
+    if changed.rowcount != 1:
+        raise RuntimeError("插件安装恢复点不能提交")
+
+
+def record_tx_error(conn: sqlite3.Connection, *, tx_id: str, error: str, now: str) -> None:
+    """armed 是尚待安装 owner 结算，不谎称已经回退安装文件。"""
+    if not check_schema(conn):
+        return
+    _ = conn.execute(
+        "UPDATE plugin_updates SET updated_at=?,error=? WHERE reload_tx_id=? AND phase='armed'",
+        (now, error, tx_id),
+    )
+
+
 def link(conn: sqlite3.Connection, *, tx_id: str, plugin_id: str, candidate_pointer: str | None) -> None:
     """同事务把实际 candidate 的资源记录接到唯一未完成更新。"""
     if not check_schema(conn):

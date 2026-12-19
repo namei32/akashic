@@ -13,7 +13,7 @@
  * 这里注入 /proc 读法，并把进程树刷新改为每拍一次：gateway 由 measured.py 拉起，
  * 默认 2s 刷新会漏掉整个启动段的内存。CPU 不取采样值，而取 measured.py 的 wait4 精确值。
  */
-import { appendFileSync, cpSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { appendFileSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { REPO_ROOT, loadPerfConfig, type PerfConfig } from "../../scripts/perf/config";
 import { EXIT_SETUP, runPerf } from "../../scripts/perf/run";
@@ -93,8 +93,6 @@ try {
     const config = loadPerfConfig(process.argv.slice(2), REPO_ROOT);
     config.harnessId = "akashic";
     config.exhausted = "error";
-    rmSync(join(side, "state/workspace"), { recursive: true, force: true });
-    cpSync(join(side, "template"), join(side, "state/workspace"), { recursive: true });
     const wire = join(config.outDir, "wire.jsonl");
     appendFileSync(wire, "");
     process.exitCode = await runPerf(config, {
