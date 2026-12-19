@@ -17,6 +17,11 @@ logger = logging.getLogger(__name__)
 
 _PLUGIN_ROLLOUT_OWNER_TURN_ENV = "AKASHIC_PLUGIN_ROLLOUT_OWNER_TURN"
 _PLUGIN_ROLLOUT_CAPABILITY_ENV = "AKASHIC_PLUGIN_ROLLOUT_CAPABILITY"
+_INTERNAL_CORE_SECRET_ENVS = (
+    _PLUGIN_ROLLOUT_CAPABILITY_ENV,
+    "AKASHIC_HOST_BRIDGE_TOKEN",
+    "AKASHIC_HOST_BRIDGE_TOKEN_FILE",
+)
 _UNIFIED_EXEC_ENV = {
     "NO_COLOR": "1",
     "TERM": "dumb",
@@ -95,7 +100,8 @@ def _log_shell_execution(
 
 def _shell_env() -> dict[str, str]:
     env = os.environ.copy()
-    env.pop(_PLUGIN_ROLLOUT_CAPABILITY_ENV, None)
+    for secret_name in _INTERNAL_CORE_SECRET_ENVS:
+        env.pop(secret_name, None)
     turn_id = running_turn_id.get()
     if turn_id:
         env[_PLUGIN_ROLLOUT_OWNER_TURN_ENV] = turn_id

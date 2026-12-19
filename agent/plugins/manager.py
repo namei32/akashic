@@ -88,7 +88,7 @@ from agent.plugins.manifest import (
     validate_workspace_plugin_data_path,
     workspace_plugin_data_dir,
 )
-from agent.plugins.bundles import plugin_choices, preset_plugin_ids, set_plugin_choice
+from agent.plugins.bundles import is_choice_enabled, plugin_choices, plugin_name_of, preset_plugin_ids, set_plugin_choice
 from agent.plugins.distribution_sources import DistributionSources
 from agent.plugins.dependency_paths import DependencyEnvironmentError, dependency_paths, root_environment, site_packages
 from agent.plugins.python_environment import PythonEnvironments
@@ -382,6 +382,7 @@ class PluginManager:
         root_map: dict[str, str] = {}
         mods, failures = self._discover_modules(
             record_source_failures=False,
+            register_contracts=False,
         )
         for failure in failures:
             identity = failure.plugin_id or f"source:{failure.source_type}:{failure.source_root}"
@@ -403,7 +404,7 @@ class PluginManager:
         result = {
             plugin_id: hashlib.sha256(
                 revisions.get(plugin_id, b"source:missing")
-                + str(manifest.get(plugin_id, "@" not in plugin_id)).encode()
+                + str(is_choice_enabled(manifest, plugin_id)).encode()
             ).hexdigest()
             for plugin_id in revisions.keys() | manifest.keys()
         }
@@ -488,6 +489,7 @@ class PluginManager:
         self,
         *,
         record_source_failures: bool,
+        register_contracts: bool = True,
     ) -> tuple[list[dict[str, str]], tuple[PluginSourceFailure, ...]]:
         mods: list[dict[str, str]] = []
         seen_names: set[str] = set()
@@ -514,8 +516,9 @@ class PluginManager:
                 continue
             seen_names.add(name)
             sources.append(source)
-        # 已安装 API 包括停用实现；同名未采用的内置源码不参与登记。
-        public_contracts.register(sources)
+        # 已安装 API 包括停用实现；同名未采用的内置源码不参与登记。后台指纹探测不触碰全局导入器。
+        if register_contracts:
+            public_contracts.register(sources)
         for source in sources:
             name = source.plugin_name
             module_path = source.plugin_root / "plugin.py"
@@ -671,7 +674,7 @@ class PluginManager:
         enabled = plugin_choices(self._workspace, self._distribution.root)
         selected = tuple(
             mod for mod in discovered
-            if enabled.get(_resolve_plugin_id(mod), "@" not in _resolve_plugin_id(mod))
+            if is_choice_enabled(enabled, _resolve_plugin_id(mod))
         )
         inputs: list[PluginGeneration] = []
         try:
@@ -903,7 +906,7 @@ class PluginManager:
         if generation.instance is None:
             changed = public_contracts.register((ResolvedPluginSource(
                 generation.code_dir, generation.source_type,
-                plugin_name=generation.plugin_id.split("@", 1)[0],
+                plugin_name=plugin_name_of(generation.plugin_id),
             ),))
             if changed:
                 raise RuntimeError("公共合同已变化，须重启进程: " + ", ".join(sorted(changed)))
@@ -916,7 +919,7 @@ class PluginManager:
             generation.instance = ComposablePlugin.from_module(
                 sys.modules[generation.module_path], manifest,
             )
-            if generation.instance.name != generation.plugin_id.split("@", 1)[0]:
+            if generation.instance.name != plugin_name_of(generation.plugin_id):
                 raise ValueError("归档插件身份不一致")
         generation.state = "loading"
 
@@ -1708,7 +1711,7 @@ class PluginManager:
         desired = {
             plugin_id
             for plugin_id, mod in discovered.items()
-            if manifest.get(plugin_id, "@" not in plugin_id)
+            if is_choice_enabled(manifest, plugin_id)
         }
         selection_ref = self._selection.read()
         selected_ids = set()
@@ -1722,7 +1725,7 @@ class PluginManager:
         explicitly_disabled = {
             plugin_id
             for plugin_id in selected_ids
-            if manifest.get(plugin_id, "@" not in plugin_id) is False
+            if not is_choice_enabled(manifest, plugin_id)
         }
         # 1. 已提交但失去实例的输入先全部挂回同一图；PENDING 消费者不能
         # 阻止后面缺失的 provider 挂载。恢复读取已选归档，不另选当前源码。
@@ -1733,7 +1736,7 @@ class PluginManager:
             and plugin_id not in explicitly_disabled
             and (plugin_ids is None or plugin_id in plugin_ids)
             and plugin_id not in blocked
-            and not dependency_paths.restart_pending(plugin_id.partition("@")[0])
+            and not dependency_paths.restart_pending(plugin_name_of(plugin_id))
         )
         restored = self._selected_generations(
             missing, self._live_root, workspace=self._workspace,
@@ -2116,7 +2119,7 @@ class PluginManager:
 
     # 持久启停选择里关掉的插件；没有选择行时与调和同一默认：内置身份启用、带 @ 的安装身份不启用。
     def _explicitly_disabled(self, plugin_id: str) -> bool:
-        return plugin_choices(self._workspace, self._distribution.root).get(plugin_id, "@" not in plugin_id) is False
+        return not is_choice_enabled(plugin_choices(self._workspace, self._distribution.root), plugin_id)
 
     # 残留排空占住的插件 -> 占住它的排空插件：旧代及其消费者，加上它们仍固定持有的上游提供方。
     # 换代这些插件会等同一批调用或撞上仍被持有的服务；闭包外的插件照常更新。
@@ -2451,7 +2454,7 @@ class PluginManager:
             return None
         provided = {f"{source.plugin_name}@{source.marketplace}" for source in self._distribution.sources}
         marketplaces = {source.marketplace for source in self._distribution.sources}
-        selected_names = {plugin_id.rpartition("@")[0] for plugin_id in selected_refs}
+        selected_names = {plugin_name_of(plugin_id) for plugin_id in selected_refs}
         installed_selected = {
             plugin_id for plugin_id, ref in selected_refs.items()
             if self._selection.read_input(ref)["source_type"] == "installed"
@@ -2461,7 +2464,7 @@ class PluginManager:
             "missing": sorted(
                 plugin_id for plugin_id in preset_plugin_ids(root)
                 if choices.get(plugin_id, False) and plugin_id not in selected_refs
-                and plugin_id.rpartition("@")[0] not in selected_names
+                and plugin_name_of(plugin_id) not in selected_names
             ),
             "retired": sorted(
                 plugin_id for plugin_id, enabled in choices.items()
@@ -2477,7 +2480,7 @@ class PluginManager:
     ) -> PluginGeneration | None:
         """准备当前安装输入，不导入或挂载插件代码。"""
         plugin_id = _resolve_plugin_id(mod)
-        if plugin_choices(self._workspace, self._distribution.root).get(plugin_id, "@" not in plugin_id) is False:
+        if not is_choice_enabled(plugin_choices(self._workspace, self._distribution.root), plugin_id):
             return None
         selection_ref = self._selection.read()
         selected_ids = set() if selection_ref is None else {
@@ -2552,7 +2555,7 @@ class PluginManager:
             generation_id = f"{plugin_id}:{namespace}:{index}"
             scope = PluginScope(plugin_id, generation_id=generation_id)
             manifest = indexed.manifest if indexed is not None else load_static_plugin_manifest(code_dir)
-            if manifest.name != plugin_id.split("@", 1)[0]:
+            if manifest.name != plugin_name_of(plugin_id):
                 raise ValueError(f"已安装插件身份改变: {plugin_id}")
             projection, config_revision = load_config(data_dir)
             generation = PluginGeneration(
@@ -2788,7 +2791,7 @@ class PluginManager:
         if reference is None:
             return frozenset()
         records = [self._selection.read_input(ref) for ref in self._selection_components(reference)]
-        return frozenset(str(item["plugin_id"]).partition("@")[0] for item in records
+        return frozenset(plugin_name_of(str(item["plugin_id"])) for item in records
                          if item["source_type"] == "installed")
 
     # 只对已安装来源、且插件根 requirements.txt 有环境的插件；其余插件的加载路径不变。
@@ -2802,7 +2805,7 @@ class PluginManager:
     def _attach_dependencies(self, generation: PluginGeneration) -> None:
         site = self._dependency_site(generation.code_dir, generation.source_type)
         if site is not None:
-            dependency_paths.attach(generation.plugin_id.split("@", 1)[0], site)
+            dependency_paths.attach(plugin_name_of(generation.plugin_id), site)
 
     def _import_plugin(self, module_name: str, plugin_root: Path) -> None:
         """只从固定制品根导入普通 plugin.py，不接受入口别名。"""

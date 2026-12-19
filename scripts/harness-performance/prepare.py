@@ -20,6 +20,25 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
+
+def remove_scratch(path: Path) -> None:
+    """仅为基准临时树内的目录恢复所有者写权限，保留文件权限并跳过符号链接。"""
+    if path.is_symlink():
+        raise ValueError(f"临时目录不能是符号链接: {path}")
+    if not path.exists():
+        return
+    for current, _, _ in os.walk(path, followlinks=False):
+        directory = Path(current)
+        if not directory.stat().st_mode & 0o200:
+            directory.chmod(directory.stat().st_mode | 0o700)
+    shutil.rmtree(path)
+
+
+def restore_workspace(template: Path, workspace: Path) -> None:
+    remove_scratch(workspace)
+    _ = shutil.copytree(template, workspace, symlinks=True)
+
+
 MOCK_PORT = 18457
 WEB_PORT = 18458
 
@@ -129,8 +148,7 @@ async def install_and_configure(side: Side, *, context_window: int = 1_000_000) 
         await app.shutdown()
 
     # 3. 模板只含 workspace；每次测量从模板复制，插件 home 的宿主缓存跨次保留。
-    if side.template.exists():
-        shutil.rmtree(side.template)
+    remove_scratch(side.template)
     _ = shutil.copytree(workspace, side.template)
 
 
