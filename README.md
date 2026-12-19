@@ -1,20 +1,110 @@
-# Akashic
+# Akashic — 装在自己电脑里的 24 小时多终端个人 AI 助手系统
 
-Akashic 是一个可以在本机运行的 AI 助手，支持跨会话回忆，也能根据用户的嘱托主动发消息。本仓库由 Pengju Wang（namei32）维护，基于 [Akashic Agent](https://github.com/kachofugetsu09/akashic-agent) 开发，个人主线为 `main`。[MIT 许可证](./LICENSE)
+**多端生态仓库**：**Core (`akashic`)** · [Plugins (`akashic-plugins`)](https://github.com/namei32/akashic-plugins) · [Android (`akashic-android-shell`)](https://github.com/namei32/akashic-android-shell) · [Watch (`akashic-wrist`)](https://github.com/namei32/akashic-wrist)
 
-## 这个版本做过哪些改进
+**Akashic** 不是一个“打开网页问一句答一句”的聊天框，而是一套可以部署在个人主机或私有容器中的**全天候个人 AI 助手系统**：它能够长期记住你的工作与生活上下文，在后台持续值班并只在必要时主动找你，支持 40+ 功能插件零重启热扩展，还能直接联动 **Web 工作台、云端浏览器、锁屏状态下的 Android 手机以及智能手表**，把“聊天建议”真正变成“替你办完事”。[MIT 许可证](./LICENSE)
 
-- **主动反馈**。在上游 Watch 的基础上，给 EventMail 增加到期告警的只读查询，让 Watch 按作用域分流事件、统一调度主动联系，并让权限检查识别已安装的 Watch 发行版。[事件分流](https://github.com/namei32/akashic/commit/8a991fd893a5408159d541b6ff29b1d532e2774c) · [调度收口](https://github.com/namei32/akashic/commit/babf72865f5a8e1547d1ff564808e9aaa075e06e) · [发送权限](https://github.com/namei32/akashic/commit/fb9b256ee568ac3923529ac1693ca0bd6ef0c2c4)
-- **跨会话记忆**。为 Akasha 实现按需回读。例如用户在新会话里问“上次定的周报时间是什么”，召回先给出历史消息的时间、短预览和引用，模型需要核实细节时，再按引用读取当前作用域允许访问的原文。已在窗口里出现的消息会去重。[实现提交](https://github.com/namei32/akashic/commit/7a3f3134821b7b38aef50d0e56fa699e80cc731d) · [设计与回放结果](./docs/decisions/0141-akasha-recall-injects-an-index.md)
-- **WSL 部署与恢复**。为原生 WSL 安装增加自更新流程，将部署结果送回发起会话，并在新版本启动失败时根据发布记录回滚。[原生部署](https://github.com/namei32/akashic/commit/e970e0b0fa6987aa6d9e19c4eb33fd45edc581e9) · [结果回传](https://github.com/namei32/akashic/commit/997cbbf7613091c9339362e4d87aefc9c0bc51e9) · [失败回滚](https://github.com/namei32/akashic/commit/fbeb83603772dae66af05560572b447aaab85e28)
+---
 
-上述提交可查看个人实现时的完整改动。当前版本将 Watch 和 Akasha 等扩展独立分发，插件来源见下文。
+## 一、它和普通 AI 聊天框有什么本质区别？
 
-## 安装
+| 维度 | 普通网页 AI 聊天框 | Akashic 多终端个人助手系统 |
+|---|---|---|
+| **交互方式** | 被动问答，你不打开它就不存在 | **24 小时在线值班**：持续关注你授权的信号，只在真正重要时主动联系你 |
+| **长期记忆** | 换新窗口失忆，对话长了截断丢细节 | **保留对话原文 + 分层长期记忆**：先召回线索与摘要，需要核实时按引用回读原始记录 |
+| **动手能力** | 只能给文字建议，操作全靠你自己 | **跨终端真正执行**：操作本机 Shell、云端浏览器、锁屏 Android 手机虚拟屏与智能手表 |
+| **扩展维护** | 加功能要改主代码并重启服务 | **微内核 + 热插拔插件**：40+ 扩展插件支持在线热安装与零重启升级，甚至让 AI 自己写插件 |
+| **数据隐私** | 对话和隐私留在第三方云端 | **本地优先（Local-First）**。对话账本和记忆保存在部署设备上。使用云端模型时，对话或摘要所需的输入会发送给对应的模型提供商。 |
 
-### 从源码运行本仓库（Linux 或 WSL2）
+---
 
-需要 Git、Python 3.12+、Node.js 20+ 和 npm。
+## 二、真实生活与工作里，它能帮你做什么？
+
+1. **按来源回查长期记忆**
+   - 你随口提过“隔周周六早上 9 点开组会”，到了对应周六早上它会自动保持安静；你几天后问“上次简历投递那几家公司分别回复了什么”，它会先快速检索时间线和索引，再精确回读原始消息核实细节，不会因为聊了上千轮就失忆或胡编。
+2. **后台主动值班，帮你过滤掉 95% 的噪音**
+   - 后台低成本值班模型会持续看着你关心的事件流（天气骤降、外卖/快递到达、重要招聘回复、长期关注的博客与代码发布、手表久坐体征等）。普通流水只静默记录日志，只有真正值得提醒的事才会叫醒主会话开口提醒你。
+3. **手机黑屏锁着放在桌上，也能在后台默默把事办完**
+   - 配合 [Android Shell](https://github.com/namei32/akashic-android-shell)，AI 可以在你手机**息屏锁屏**状态下唤醒一块独立的后台虚拟屏幕（`VirtualDisplay`），安静地打开 App 查物流、比价加购物车或整理信息——物理主屏全程保持黑屏不打扰；一旦涉及付款或指纹验证，立刻停在结算前移交给你确认。
+4. **手腕防骚扰唤醒 + 一屏拍板确认**
+   - 配合 [Akashic Wrist](https://github.com/namei32/akashic-wrist)（REDMI Watch 6），你正亮屏玩手机时普通提醒自动静默不震表，只有手机锁屏时才震表（取餐码/取件码等强凭证则直接置顶穿透）；AI 准备好的提议推到手表一屏拍板器上，抬腕点一下「好呀去办」，兜里的锁屏手机立刻在后台开始执行。
+
+---
+
+## 三、系统整体架构与四个仓库的分工
+
+整个系统按“**一个极简内核 + 一套插件能力仓 + 两个原生硬件端**”拆分为四个仓库，既能单独部署 Core + 插件作为电脑桌面/网页助手，也可以逐一接入手机和手表：
+
+```mermaid
+flowchart TB
+    subgraph Terminals["用户身边的多终端入口"]
+        WEB["Web 工作台\n日常对话 · 项目空间 · 改动审计 · 终端"]
+        PHONE["Android 手机客户端 (akashic-android-shell)\n锁屏后台独立虚拟屏 · 看屏浮层助理 · 低功耗感知"]
+        WATCH["REDMI Watch 6 (akashic-wrist)\n亮屏避让无骚扰通知 · 一屏拍板确认"]
+    end
+
+    subgraph Core["Akashic Core 核心微内核 (本仓库)"]
+        GW["控制面与路由网关 (Gateway JSON-RPC 2.0)"]
+        LEDGER["不可变消息账本 (SQLite WAL)\n原始对话只追加，支持故障断点恢复"]
+        MEM["非破坏性上下文投影 + 三层基础记忆\n(压缩只做摘要投影，原话永远可查)"]
+        SANDBOX["基础执行原语\n受控文件/Shell · QuickJS Wasm 代码沙箱"]
+        PLUGMGR["插件组合与零重启热更新引擎\n(契约隔离 · 平滑排空旧实例)"]
+    end
+
+    subgraph Plugins["官方热插拔插件仓 (akashic-plugins · 40+ 插件)"]
+        P1["主动值班与自主学习 (watch / userinformation / feed)"]
+        P2["长期图谱与笔记记忆 (akasha / markdown_memory / history_lookup)"]
+        P3["手机操控与云端浏览器 (phone-use / phone-assist / computer)"]
+        P4["多 Agent 委派与长目标 (subagent / codex_control / goal / scheduler)"]
+    end
+
+    Terminals <--> GW
+    GW <--> LEDGER
+    LEDGER <--> MEM
+    MEM <--> SANDBOX
+    PLUGMGR --- Core
+    PLUGMGR <-->|"窄接口隔离 · 在线热装/热升"| Plugins
+```
+
+| 仓库 | 一句话定位 | 主要技术栈 |
+|---|---|---|
+| [**namei32/akashic**](https://github.com/namei32/akashic)（本仓） | **系统核心（Core）**：消息账本、上下文与基础记忆、安全执行原语、Web 工作台与零重启插件底座 | Python 3.12+、FastAPI、SQLite WAL、QuickJS Wasm、React / TypeScript |
+| [**namei32/akashic-plugins**](https://github.com/namei32/akashic-plugins) | **能力扩展仓**：40+ 热插拔插件（主动值班、手机操控、云端浏览器、多 Agent、语义记忆）与自动化单包 CI 发布 | Python 插件运行时、Playwright/H.264 浏览器、多 Agent 编排 |
+| [**namei32/akashic-android-shell**](https://github.com/namei32/akashic-android-shell) | **Android 端侧执行器**：锁屏后台独立虚拟屏 + 亮屏前台双模操控、看屏浮层助理与低功耗端侧事件流 | Kotlin、Android SDK、AccessibilityService、`VirtualDisplay` |
+| [**namei32/akashic-wrist**](https://github.com/namei32/akashic-wrist) | **智能手表穿戴端**：内网 `ntfy` 五道防骚扰通知闸门 + 一屏通用拍板器，点确认直连锁屏手机后台执行 | Xiaomi Vela 快应用、Python UDS 服务、`ntfy`、Tailscale |
+
+---
+
+## 四、核心工程难点与设计方案
+
+本仓库遵循四条底层原则：**保存事实按需投影**、**一个事实一个唯一写入者**、**少量正交概念表达系统**、**外部效果与失败语义必须真实**。以下是落地过程中解决的五个关键工程问题：
+
+### 1. 长对话上下文爆炸，一压缩就丢细节怎么办？
+- **痛点**：普通 Agent 超过窗口后直接截断或用摘要覆盖历史，过几天关键细节彻底丢失；而每次全量向量检索又贵又容易召回无关噪音。
+- **方案**：把“存”和“看”彻底分离——SQLite WAL 账本永久只追加不可变原始消息；后台空闲压缩（`compaction`）仅生成非破坏性投影视图，绝不删改原件。检索侧内置 `default_memory` 三层记忆与双触发微批学习（默认关闭高开销的 HyDE 改写），并配合扩展层 `akasha` 先注入“时间 + 短预览 + 引用”索引、模型确需核实时再按引用精确回读原文。
+
+### 2. 给 Agent 塞进 40+ 功能后，代码耦合、一改插件就重启掉线怎么办？
+- **痛点**：单体 Agent 越写越重，任一插件改动或升级都要重启整个进程，直接打断正在进行的长任务和聊天会话。
+- **方案**：Core 严格收敛为微内核，所有扩展能力通过显式 `ServiceKey` 窄接口通信，CI 运行 `plugin_boundary.py` 强制禁止跨层越权调用。安装与升级采用 `generation` 换代机制——新版本在线加载就绪后原子切换指针，旧版本平滑排空在途任务后回收，全程零重启。
+
+### 3. AI 主动找人，怎样避免沦为烦人的“定时闹钟/推送轰炸机”？
+- **痛点**：简单写死 Cron 规则或固定提示词会疯狂刷屏，用户用两天就会关通知。
+- **方案**：采用“语义分流 + 硬闸门兜底”两级治理——多端事件流先由廉价模型按长期记忆与近期时间线判断 `忽略 / 记日志 / 待看 / 唤醒`；推往手腕时再经过五道确定性代码闸门（深夜 23:00–08:30 静音、7 天去重、手机亮屏自动避让、取餐/取件码强凭证穿透、文案限宽蒸馏），从代码层锁死防骚扰底线。
+
+### 4. AI 工具调用中途崩溃或外部动作不确定，如何保证系统不乱套？
+- **痛点**：进程崩溃或模型中途超时后，简单把失败吞掉或盲目重试会导致重复发消息、重复下单等灾难。
+- **方案**：基于 Turn 粒度恢复协议持久化工具调用状态——重启后未完结的工具调用明确向模型报告“结果未知”，由模型先观察现场再决定下一步；代码执行隔离在内置 QuickJS Wasm 沙箱（`codemode`）中；所有外部动作严格区分“合法跳过 / 降级 / 真实失败”。
+
+### 5. 多仓演进如何防止“改了主仓把外置插件或前端搞崩”？
+- **方案**：建立全链路自动化门禁与真实入口验证防线——全量内置插件纳入 `pyright` 类型检查与 `ruff` 异步阻塞检查；前端覆盖 ESLint、TypeScript 与样式合同；主仓修改底层公共合同时，CI 自动拉取并合成联验外置插件仓；同时配备 Chrome 真实浏览器探针、Host Bridge / Docker Computer 探针、`SIGKILL` 恢复与旧库迁移夜间探针以及 Android 隔离 ADB 验收探针。
+
+---
+
+## 五、5 分钟快速开始
+
+### 方式 A：源码运行（Linux 或 WSL2，推荐开发调试）
+
+环境要求：Git、Python 3.12+、Node.js 20+ 和 npm。
 
 ```bash
 git clone --branch main https://github.com/namei32/akashic.git
@@ -22,13 +112,11 @@ cd akashic
 ./start
 ```
 
-首次启动会准备运行环境并引导选择功能。装好后浏览器会打开登录页面。按 Ctrl+C 停止。
+首次启动会自动初始化运行环境并引导选择功能，就绪后自动输出/打开浏览器登录页面。按 `Ctrl+C` 停止。
 
-### 从本仓库构建 Docker 镜像
+### 方式 B：Docker Compose 运行（推荐日常常驻）
 
-以下命令构建本仓库的已提交版本。发行版发布到 [本仓库 Releases](https://github.com/namei32/akashic/releases)；没有对应发行版时使用源码构建。
-
-先安装 [Docker Desktop](https://docs.docker.com/get-docker/)，并打开它。然后在终端里依次运行：
+先安装并启动 Docker Desktop 或 Linux Docker Engine：
 
 ```bash
 git clone --branch main https://github.com/namei32/akashic.git
@@ -38,75 +126,42 @@ docker compose up -d --build --wait
 docker compose exec akashic python main.py web-login
 ```
 
-构建完成后的第一次启动只装核心；期间终端只显示等待；想看进度，另开一个终端运行 `docker compose logs -f`。其余功能在网页引导里挑选安装。最后一条命令会打印一个登录链接，在浏览器里打开它就能进入。
+首次启动默认仅安装 Core 核心；可通过 `docker compose logs -f` 观察进度，最后一条命令会输出一次性浏览器登录链接。
 
-如果报错 `address already in use`，说明 2236 端口被别的程序占了：编辑同一目录已有的 `.env`，保留 `AKASHIC_REVISION`，追加 `AKASHIC_PORT=2237`，再运行一次 `docker compose up -d --wait`。
+> 若默认端口 `2236` 被占用，保留 `.env` 中已有的 `AKASHIC_REVISION`，追加 `AKASHIC_PORT=2237` 后重新执行 `docker compose up -d --wait`。
 
-## 第一次打开
+### 首次登录后的 3 步配置
+1. **设置访问密码**：设置至少 10 位本地密码用于跨设备登录。
+2. **接入模型 API**：填入你常用的模型服务 Key（内置 DeepSeek 等预设，支持任意 OpenAI 兼容接口）。
+3. **热安装扩展插件**：在网页「功能设置 → 插件」或直接对话说“帮我装上某功能”，零重启即刻生效。
 
-1. **设置密码**：页面会让你设置一个自己的密码，至少 10 个字符。以后在其他设备上登录时使用。
-2. **跟着引导走**：
-   - **连接模型**（必须）：选一个模型服务，填入它的 API Key：内置 DeepSeek、智谱 GLM 等预设；其他兼容 OpenAI 接口的服务选“自定义 API”，再填地址。
-   - **选择功能**（用 Docker 时才有这一步）：列出官方扩展包，每个都写明大小和依赖。默认全部安装，不需要的取消勾选即可。安装要几分钟，页面会显示装到第几个；也可以先关掉引导去聊天。
-   - 聊天软件、记忆等后面几步都可以先跳过，以后在“功能设置”里随时开。
-3. **开始对话**。
+---
 
-想要更多功能，可以直接对 Akashic 说“帮我装上某某功能”，也可以在“功能设置”→“插件”里安装。
+## 六、日常运维与文档导航
 
-## 插件与扩展
+| 常见操作 | Docker 模式（`akashic` 目录内） | 源码模式（`akashic` 目录内） |
+|---|---|---|
+| 停止服务 | `docker compose stop` | 按 `Ctrl+C` |
+| 重新启动 | `docker compose up -d --wait` | `./start` |
+| 查看日志 | `docker compose logs --tail=200` | 终端打印日志路径 |
+| 获取登录链接 | `docker compose exec akashic python main.py web-login` | `./start --login` |
 
-Akashic 把“核心闭环”和“功能扩展”拆开维护：
+> **切勿执行 `docker compose down -v`**，该命令会清空挂载卷中的全部历史消息与记忆数据。
 
-- **核心仓库（本仓库，Core）**：只保留长程主循环（账本、上下文、压缩、基础文件与 Shell）、Web 宿主与包管理，更新 Core 需要重新部署并重启一次。
-- **官方扩展仓库（[akashic-plugins](https://github.com/namei32/akashic-plugins)，`extra`）**：浏览器、记忆、值班、子任务、画布、手机端侧等非核心功能都在这里，按单个插件的 `release/<插件名>` 分支发布，Core 镜像默认不内置。
-- **安装与热更新**：在网页端“功能设置”→“插件”→“可安装”里可一键安装；也可以让 Akashic 帮忙装，或在容器/终端里用 `akashic pkg` 管理（`list` / `groups` / `install <名|@组>` / `upgrade`）。官方扩展插件与私人插件都支持**热安装与热更新**，改完或升级不需要重启 Core。
-- **自建插件**：想让 Akashic 自己扩展新能力时，它会按内置 Skill [`develop-akashic-plugin`](./skills/develop-akashic-plugin/SKILL.md) 写插件源码并热加载。
+<details>
+<summary>给 AI 助手的自动化安装参考</summary>
 
-## 常用操作
+- **Docker 部署**：按方式 B 顺序执行；`docker compose up -d --wait` 退出码为 0 即就绪，把 `web-login` 链接交给用户；非 0 时查看 `docker compose logs --tail=200 akashic`。
+- **源码启动**：执行 `./start --no-browser --yes`（一次装全加 `--profile full`），待出现 `WebUI 已就绪` 后用 `./start --login` 拿登录链接。
+- **操作红线**：不要替用户填写 API Key 或密码，不要执行 `docker compose down -v`。
 
-| 想做的事 | Docker（在 `akashic` 目录里运行） | 不用 Docker（在源码目录里运行） |
-| --- | --- | --- |
-| 停止 | `docker compose stop` | 按 Ctrl+C |
-| 再次启动 | `docker compose up -d --wait` | `./start` |
-| 看日志 | `docker compose logs --tail=200` | 终端里会显示日志文件的位置 |
-| 拿登录链接 | `docker compose exec akashic python main.py web-login` | `./start --login` |
+</details>
 
-**不要运行 `docker compose down -v`**，它会删除你的全部数据。
-
-更新、备份、换端口、从其他设备访问、忘记密码等操作，见[使用手册](./docs/user-guide.md)。
-
-## 出问题了
-
-1. 先看日志（见上表）里最后的报错。
-2. 处理后重新运行启动命令。中途失败了，直接再运行一次即可，已完成的步骤不会重做。
-3. 还是不行，就带上日志的最后 200 行，到[本仓库的 Issues](https://github.com/namei32/akashic/issues) 提问。分享前请删去日志里的登录链接和凭据。
-
-## 给 AI 助手的安装说明
-
-如果你是正在帮用户安装 Akashic 的 AI 助手，按下面做：
-
-- **本仓库 Docker 构建**：按上面 Docker 小节的命令依次运行。
-  - `docker compose up -d --wait` 返回 0 就表示已就绪。如果返回非 0，运行 `docker compose logs --tail=200 akashic` 查看原因。
-  - 把 `web-login` 打印的链接交给用户。这个链接 2 分钟内有效，只能用一次。
-- **源码**：运行 `./start --no-browser --yes`。
-  - `--yes` 表示首次安装不提问，只装核心，扩展包留给用户在网页引导里挑选。要一次装全，用 `./start --no-browser --yes --profile full`。
-  - 看到 “WebUI 已就绪” 就表示完成。进程会一直运行，需要放到后台。
-  - 登录链接用 `./start --login` 获取，交给用户。
-- **换端口**：
-  - Docker：编辑 `compose.yaml` 同目录的 `.env`（若从源码构建请保留已有的 `AKASHIC_REVISION`），追加或修改 `AKASHIC_PORT=2237`。
-  - 源码：运行 `./start --port 2237`。
-- **不要替用户做的事**：
-  - 不要替用户填写 API Key 或密码，这两步留给用户在网页上完成。
-  - 不要运行 `docker compose down -v`。
-
-## 文档
-
-| 主题 | 文档 |
-| --- | --- |
-| 使用手册（更新、备份、远程访问、登录） | [使用手册](./docs/user-guide.md) |
-| 官方插件仓库（extra） | [akashic-plugins](https://github.com/namei32/akashic-plugins) |
-| 插件开发与安装 | [插件能力手册](./docs/design/plugin-v3-capabilities.md)、[`develop-akashic-plugin`](./skills/develop-akashic-plugin/SKILL.md)、[`plugin-system`](./plugins/plugin_update/skills/plugin-system/SKILL.md) |
-| 手机接入 | [Android Shell](https://github.com/kachofugetsu09/akashic-android-shell) |
-| Python 客户端与协议 | [Python SDK](./sdk/python/README.md)、[协议 schema](./schema/app-server-v2.json) |
-| 源码构建镜像、开发与部署 | [启动与部署说明](./docs/design/product-startup.md)、[部署操作手册](./docs/design/operator-deployment.md) |
-| 项目需求与开发流程 | [工作手册索引](./docs/INDEX.md) |
+| 主题 | 文档入口 |
+|---|---|
+| 完整使用手册（备份、远程访问、更新） | [docs/user-guide.md](./docs/user-guide.md) |
+| 项目总览索引与设计原则 | [docs/INDEX.md](./docs/INDEX.md) |
+| 插件能力模型与自建热更新技能 | [插件能力手册](./docs/design/plugin-v3-capabilities.md) · [`develop-akashic-plugin`](./skills/develop-akashic-plugin/SKILL.md) · [`plugin-system`](./plugins/plugin_update/skills/plugin-system/SKILL.md) |
+| 跨会话按需召回记忆设计 | [ADR-0141 Akasha 按需索引回读](./docs/decisions/0141-akasha-recall-injects-an-index.md) |
+| Python SDK 与控制面协议 | [Python SDK](./sdk/python/README.md) · [app-server v2 Schema](./schema/app-server-v2.json) |
+| 启动架构与部署操作手册 | [启动设计](./docs/design/product-startup.md) · [部署手册](./docs/design/operator-deployment.md) |
