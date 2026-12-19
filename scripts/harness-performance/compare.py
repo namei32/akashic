@@ -18,6 +18,8 @@ from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from prepare import remove_scratch, restore_workspace
+
 HERE = Path(__file__).resolve().parent
 PROMPT = "Complete the scripted tool work."
 EXPECTED_OUTPUT = "bench-tick-{:04d}\n"
@@ -86,8 +88,7 @@ def generate_script(benchmark: Path, turns: int, out: Path) -> None:
 
 def prepare_side(root: Path, side: Path, benchmark: Path, python: str) -> None:
     """每次对比从当前提交准备发行版，只在本次各轮测量间复用。"""
-    if side.exists():
-        shutil.rmtree(side)
+    remove_scratch(side)
     _ = subprocess.run([python, str(HERE / "prepare.py"), "--root", str(root), "--side", str(side),
                         "--benchmark", str(benchmark)], check=True)
 
@@ -100,6 +101,7 @@ def install_playground(benchmark: Path) -> None:
 
 
 def measure(benchmark: Path, python: str, root: Path, side: Path, script: Path, out: Path) -> int:
+    restore_workspace(side / "template", side / "state/workspace")
     out.mkdir(parents=True)
     (out / "tool-cwd").mkdir()
     env = {**os.environ, "AK_ROOT": str(root), "AK_SIDE": str(side), "AK_TOOLS": str(HERE), "AK_PYTHON": python}
@@ -307,7 +309,7 @@ def run_pairs(count: int, step: Callable[[str, int], Run]) -> list[tuple[Run, Ru
 def main() -> int:
     args = parse_args(sys.argv[1:])
     if (args.work / "runs").exists():
-        shutil.rmtree(args.work / "runs")
+        remove_scratch(args.work / "runs")
     args.work.mkdir(parents=True, exist_ok=True)
     install_playground(args.benchmark)
     script = args.work / "script.json"
