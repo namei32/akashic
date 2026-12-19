@@ -20,12 +20,12 @@ from utils.timing import measure
 from agent.plugins.files import encode_tree, sync_directory, tree_entries
 from agent.plugins.requirements_check import BUNDLED_WHEELS_DIR, check_bundled_wheels
 from agent.plugins.resources import declared_refs
+from agent.plugins.source_revision import ENVIRONMENT_FILE as ENVIRONMENT_FILE
 from agent.plugins.static_manifest import StaticPluginManifest, StaticPythonRuntime
 
 if TYPE_CHECKING:
     from agent.plugins.dependency_constraints import Constraints
 
-ENVIRONMENT_FILE = ".akashic-python-environment"
 # 显式声明"这些依赖要进主进程"的文件；存在且非空才有进程内环境，根 requirements.txt 仍只是子进程 runtime。
 INPROCESS_REQUIREMENTS = "requirements.inprocess.txt"
 # 进程内环境在 refs 映射里的键；磁盘发现的 runtime_root 不会带尾随斜杠，所以不可能与任何子进程 runtime 冲突。
