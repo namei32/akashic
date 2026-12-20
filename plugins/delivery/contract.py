@@ -132,7 +132,10 @@ class DeliveryHistory(Protocol):
         visibility: Literal["listed", "internal"] | None = None,
     ) -> tuple[DeliveredMessage, ...]: ...
     def status(self, message_id: str, sink: str) -> Mapping[str, object] | None:
-        """单渠道回执；可选 confirmed_at 为该渠道在本地确认送达的带时区 ISO 时间，不是已读时间。"""
+        """单渠道回执；可选 confirmed_at 为该渠道在本地确认送达的带时区 ISO 时间，不是已读时间。
+
+        时间缺失或为空时不可用其他渠道或消息首达时间代替。
+        """
         ...
 
 
