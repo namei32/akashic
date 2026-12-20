@@ -3,34 +3,54 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from collections.abc import Callable
 from dataclasses import dataclass, field
+import threading
 from typing import TypeVar, cast
 
 T = TypeVar("T")
+
+_BULK_EXECUTOR_LOCK = threading.Lock()
+_BULK_EXECUTOR: ThreadPoolExecutor | None = None
+
+
+def _bulk_executor() -> ThreadPoolExecutor:
+    global _BULK_EXECUTOR
+    executor = _BULK_EXECUTOR
+    if executor is None:
+        with _BULK_EXECUTOR_LOCK:
+            executor = _BULK_EXECUTOR
+            if executor is None:
+                executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="akashic-bulk-io")
+                _BULK_EXECUTOR = executor
+    return executor
 
 
 @dataclass
 class _FileIoState:
     slots: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(4))
+    bulk_slots: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(2))
     users: int = 0
 
 
 _FILE_IO_SLOTS: dict[asyncio.AbstractEventLoop, _FileIoState] = {}
 
 
-async def run_file_io(fn: Callable[[], T]) -> T:
-    """最多四个磁盘操作并行；取消后仍等物理工作结束才归还锁与 owner。"""
+async def run_file_io(fn: Callable[[], T], *, bulk: bool = False) -> T:
+    """交互通道最多四并发，后台批量通道独立两并发；取消后仍等物理工作结束才归还锁与 owner。"""
     # 1. 等待名额时可以取消；线程启动后不能把取消当作工作已结束。
     loop = asyncio.get_running_loop()
     state = _FILE_IO_SLOTS.get(loop)
     if state is None:
         state = _FILE_IO_SLOTS[loop] = _FileIoState()
     state.users += 1
+    slots = state.bulk_slots if bulk else state.slots
+    executor = _bulk_executor() if bulk else None
     try:
-        async with state.slots:
-            work = loop.run_in_executor(None, copy_context().run, fn)
+        async with slots:
+            work = loop.run_in_executor(executor, copy_context().run, fn)
             cancelled: asyncio.CancelledError | None = None
             while not work.done():
                 try:
@@ -54,6 +74,11 @@ async def run_file_io(fn: Callable[[], T]) -> T:
         state.users -= 1
         if state.users == 0:
             del _FILE_IO_SLOTS[loop]
+
+
+async def run_bulk_file_io(fn: Callable[[], T]) -> T:
+    """后台扫描与批量落盘专用通道；与交互前景磁盘操作隔离，不抢占前景名额。"""
+    return await run_file_io(fn, bulk=True)
 
 
 async def shield_until_done(
