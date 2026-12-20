@@ -7,7 +7,7 @@ import subprocess
 import sys
 import time
 
-_REPOSITORY = "https://github.com/kachofugetsu09/akashic-plugins.git"
+_REPOSITORY = "https://github.com/namei32/akashic-plugins.git"
 
 
 def _pin(checkout: Path) -> str:

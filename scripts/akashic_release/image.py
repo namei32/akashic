@@ -11,7 +11,7 @@ from scripts.build_host_runtime_release import build_distribution_release
 from scripts.host_toolchain_identity import declared_toolchain_identity
 
 # 发布流水线为 main 上每个提交推送的 Core 发行镜像；AKASHIC_IMAGE_REPOSITORY 可换成自建仓库，空字符串表示只在本机构建。
-_DEFAULT_REPOSITORY = "ghcr.io/kachofugetsu09/akashic-core"
+_DEFAULT_REPOSITORY = "ghcr.io/namei32/akashic-core"
 _BASE_IMAGE = "archlinux@sha256:345a872f6c95e082d4b8c050af637eebb57402c6e2177b411c3acf7df84eb33b"
 _ARCH_SNAPSHOT = "2026/08/09"
 

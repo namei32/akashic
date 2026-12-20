@@ -16,7 +16,7 @@ from typing import Literal, cast
 
 from agent.plugins.manifest import plugins_root
 
-DEFAULT_EXTRA_REPO = "https://github.com/kachofugetsu09/akashic-plugins.git"
+DEFAULT_EXTRA_REPO = "https://github.com/namei32/akashic-plugins.git"
 BRANCH_PREFIX = "refs/heads/release/"
 INDEX_REF = "refs/heads/index"
 _GIT_TIMEOUT_S = 60

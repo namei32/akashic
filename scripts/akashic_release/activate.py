@@ -220,7 +220,7 @@ def release_environment(
     return values
 
 
-DEFAULT_ORIGIN = "https://github.com/kachofugetsu09/akashic-agent.git"
+DEFAULT_ORIGIN = "https://github.com/namei32/akashic.git"
 
 
 # 宿主 /etc/localtime 通常链接到 zoneinfo 下的 IANA 名；取不到时用 UTC。
