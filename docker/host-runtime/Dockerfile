@@ -14,8 +14,6 @@ ENV HOME=/home/huashen \
     PYTHONUNBUFFERED=1
 
 RUN printf '%s\n' \
-        'CacheServer = https://mirrors.tuna.tsinghua.edu.cn/archlinux/$repo/os/$arch' \
-        'CacheServer = https://mirrors.ustc.edu.cn/archlinux/$repo/os/$arch' \
         "Server = https://archive.archlinux.org/repos/${AKASHIC_ARCH_SNAPSHOT}/\$repo/os/\$arch" \
         > /etc/pacman.d/mirrorlist \
     && pacman --disable-download-timeout -Syyu --noconfirm \
