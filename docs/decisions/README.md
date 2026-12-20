@@ -201,3 +201,15 @@
 | [0122](0122-web-ingress-guard-plugin.md) | proposed / implemented for review | Web 入口守卫是可选插件，本机进程可信；修订 0017 的认证 non-goal | SEC、PLG、WEBUI |
 | [0122](0122-interactive-terminal.md) | proposed / implemented for review | 工作台终端是用户自己的交互 shell，PTY 归执行主机 | WEBUI、PLG |
 | [0121](0121-plugin-install-settles-from-disk.md) | proposed / implemented for review | 中断的插件安装按指针结算，启动以磁盘修正外置输入 | PLG-013、STA |
+
+## 本地分叉决策（`local/`，不占用上游四位递增号）
+
+本仓库独有决策统一放进 `docs/decisions/local/L*.md`，避免与上游 `0168+` 编号冲突：
+
+| 编号 | 状态 | 决定 | 关联条款 |
+|---|---|---|---|
+| [L001](local/L001-namei-owns-release-sources.md) | accepted（原 0168） | `namei32/akashic` 纯底座、`namei32/akashic-plugins` 全产品插件仓与 `ghcr.io/namei32/*` 归属 | PLG、MIG、BAK |
+| [L002](local/L002-publisher-authority-is-independent.md) | superseded by L003（原 0169） | 独立发布权历史记录与宿主隔离边界 | RUN-013、CAP-001 |
+| [L003](local/L003-restore-upstream-self-deploy.md) | accepted（原 0170） | 恢复上游用户 systemd 自部署入口与 worker | RUN-013、CAP-001 |
+| [L004](local/L004-default-memory-three-tier-and-hyde-cutoff.md) | accepted（原 0171） | `default_memory` 三层记忆检索架构与关闭默认 HyDE | MEM |
+| [L005](local/L005-verification-first-static-gates-and-real-probes.md) | accepted（原 0173） | 验证优先：静态门禁与真实入口探针防线 | TST-001～TST-008 |
