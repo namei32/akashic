@@ -131,7 +131,9 @@ class DeliveryHistory(Protocol):
         excluded_sources: frozenset[str] = frozenset(),
         visibility: Literal["listed", "internal"] | None = None,
     ) -> tuple[DeliveredMessage, ...]: ...
-    def status(self, message_id: str, sink: str) -> Mapping[str, object] | None: ...
+    def status(self, message_id: str, sink: str) -> Mapping[str, object] | None:
+        """单渠道回执；可选 confirmed_at 为该渠道在本地确认送达的带时区 ISO 时间，不是已读时间。"""
+        ...
 
 
 class FinalOutputTurn(Protocol):

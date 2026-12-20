@@ -78,6 +78,7 @@ class DeliveryHistory:
             "channel": delivery.sink.name,
             "recipient": delivery.sink.address,
             "status": delivery.phase,
+            "confirmed_at": delivery.confirmed_at.isoformat() if delivery.confirmed_at is not None else None,
             "receipt": None if delivery.receipt is None else delivery.receipt.model_dump(mode="json"),
         }
 
