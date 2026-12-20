@@ -104,7 +104,9 @@ def _capture_derived_db(db_path: Path) -> dict[str, object] | None:
         tables = _existing_tables(conn)
         embeddings: dict[str, str] = {}
         if "message_embeddings" in tables:
-            for row in conn.execute("SELECT message_id, model, dimension, embedding FROM message_embeddings"):
+            cols = _table_columns(conn, "message_embeddings")
+            dim_col = "dim" if "dim" in cols else ("dimension" if "dimension" in cols else "0")
+            for row in conn.execute(f"SELECT message_id, model, {dim_col}, embedding FROM message_embeddings"):
                 key = f"{row[0]}|{row[1]}|{int(row[2])}"
                 raw = row[3] if isinstance(row[3], bytes) else str(row[3]).encode("utf-8")
                 embeddings[key] = _sha256_bytes(raw)
