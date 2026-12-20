@@ -14,9 +14,10 @@ import subprocess
 import sys
 import time
 
+from scripts.akashic_release.host_plugins import bind_host_plugins
+from scripts.akashic_release.activate import DEFAULT_ORIGIN
 from scripts.akashic_release.doctor import read_environment
 from scripts.akashic_release.manifest import read_json, write_json, release_lock
-from scripts.akashic_release.source import DEFAULT_ORIGIN
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "sdk/python/src"))
@@ -53,11 +54,15 @@ def _commit_subject(checkout: Path) -> str | None:
 
 def submit(args: argparse.Namespace) -> dict[str, object]:
     """持久接纳原调用，并确认独立 worker 的 exec；不等待更新。"""
+    bind_host_plugins(Path(read_environment(args.runtime_env)["AKASHIC_RUNTIME_CHECKOUT"]))
     from plugins.gateway.runtime_stop import StopParams
 
     if re.fullmatch(r"[0-9a-f]{40}", args.commit) is None:
         raise ValueError("--commit 必须是完整 40 位 SHA")
-    context = json.loads(os.environ.get("AKASHIC_CALL_CONTEXT", "{}"))
+    # 自部署要知道是哪一轮对话发起的（停机排空、完成后回报），只有助手的 Shell 调用才带这份上下文。
+    if "AKASHIC_CALL_CONTEXT" not in os.environ:
+        raise RuntimeError("submit 只能由 Akashic 在对话里调用；自己升级请重新运行安装命令")
+    context = json.loads(os.environ["AKASHIC_CALL_CONTEXT"])
     identity = hashlib.sha256(json.dumps(context, sort_keys=True).encode()).hexdigest()[
         :32
     ]
@@ -189,8 +194,7 @@ async def _prepare_stop(
                 Path(current["AKASHIC_WORKLOAD_RUNTIME_DIR"]) / "controller.sock"
             ).status()
             result["controllerId"] = controller["controller_id"]
-            result["containerId"] = (await asyncio.to_thread(
-                subprocess.check_output,
+            result["containerId"] = subprocess.check_output(
                 [
                     "docker",
                     "inspect",
@@ -199,7 +203,7 @@ async def _prepare_stop(
                     current["AKASHIC_CONTAINER_NAME"],
                 ],
                 text=True,
-            )).strip()
+            ).strip()
             return result
         except Exception:
             await client.request("runtime/cancel-stop", request["stop"])
@@ -288,7 +292,7 @@ def _exec_target(path: Path, request: dict[str, Any]) -> None:
     """准备目标产物后用其解释器替换当前 worker，保持同一 job 和 writer。"""
     source = path.with_suffix(".source")
     root = Path(request["root"])
-    origin = DEFAULT_ORIGIN
+    origin = read_environment(Path(request["runtimeEnv"])).get("AKASHIC_RELEASE_ORIGIN", DEFAULT_ORIGIN)
     source.mkdir()
     subprocess.run(["git", "init", "--quiet", str(source)], check=True)
     subprocess.run(["git", "remote", "add", "origin", origin], cwd=source, check=True)
@@ -321,6 +325,8 @@ def _exec_target(path: Path, request: dict[str, Any]) -> None:
             str(source),
             "--commit",
             request["targetCommit"],
+            "--origin",
+            origin,
             "--root",
             str(root),
             "--runtime-env",
@@ -347,7 +353,6 @@ def _exec_target(path: Path, request: dict[str, Any]) -> None:
 def worker(args: argparse.Namespace) -> dict[str, object]:
     """保留任务错误，调用既有发布器；不合并 PR、不发送新模型消息。"""
     from scripts.akashic_release.cli import install
-    from plugins.gateway.runtime_stop import StopParams
 
     path = args.request.resolve(strict=True)
     with release_lock(path.with_suffix(".lock"), wait=True):
@@ -362,16 +367,18 @@ def worker(args: argparse.Namespace) -> dict[str, object]:
         write_json(path, record)
     try:
         request = record["request"]
+        current = read_environment(Path(request["runtimeEnv"]))
+        bind_host_plugins(Path(current["AKASHIC_RUNTIME_CHECKOUT"]))
+        from plugins.gateway.runtime_stop import StopParams
         stop = StopParams.model_validate(request["stop"])
         root = Path(request["root"])
         if path != _request_path(root, stop.request_id):
             raise ValueError("部署请求不属于正式任务目录")
         source = path.with_suffix(".source")
-        current = read_environment(Path(request["runtimeEnv"]))
         ready = read_json(Path(current["AKASHIC_WORKSPACE"]) / ".runtime-ready.json")
         if ready["bootId"] != request["stop"]["boot_id"]:
             raise RuntimeError("原 boot 已被替换，不停止新实例")
-        origin = DEFAULT_ORIGIN
+        origin = current.get("AKASHIC_RELEASE_ORIGIN", DEFAULT_ORIGIN)
         if not args.prepared:
             _exec_target(path, request)
         record["phase"] = "preparing"

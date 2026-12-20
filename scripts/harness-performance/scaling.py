@@ -10,6 +10,7 @@ import argparse
 import asyncio
 import json
 import os
+import shutil
 import signal
 import statistics
 import subprocess
@@ -23,9 +24,21 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, cast
 
-from prepare import MOCK_PORT, Side, build_distribution, environment, install_and_configure, remove_scratch, restore_workspace, side_paths
+from prepare import MOCK_PORT, Side, build_distribution, environment, install_and_configure, side_paths
 
 _READY_TIMEOUT_S = 180.0
+
+
+# 插件资源目录安装后只读；重跑前先恢复写权限再删除。
+def _remove(path: Path) -> None:
+    def writable(function: object, target: str, error: BaseException) -> None:
+        for parent in (Path(target).parent, Path(target)):
+            if parent.exists():
+                parent.chmod(parent.stat().st_mode | 0o700)
+        shutil.rmtree(target) if Path(target).is_dir() else Path(target).unlink()
+
+    if path.exists():
+        shutil.rmtree(path, onexc=writable)
 
 
 @dataclass
@@ -193,7 +206,8 @@ class _Size:
 # 先灌出指定长度的会话，再在同一会话上测一段工具循环；返回每轮间隔（毫秒）与 gateway 每轮 CPU（毫秒）。
 def _measure(side: Side, mock: _Mock, work: Path, size: _Size, rounds: int, warmup: int) -> tuple[list[float], float]:
     workspace = work / size.name
-    restore_workspace(side.template, workspace)
+    _remove(workspace)
+    _ = shutil.copytree(side.template, workspace)
     gateway = _Gateway(side, workspace, work / f"{size.name}-gateway.log")
     try:
         session = gateway.loop(size.seed_rounds, None)
@@ -246,7 +260,7 @@ def main() -> int:
         if side.template.exists() and (not stamp_path.exists() or stamp_path.read_text() != stamp):
             raise SystemExit(f"{work} 里的模板来自别的提交或参数，换一个新的 --work 目录")
         if not side.template.exists():
-            remove_scratch(side.state)
+            _remove(side.state)
             side.state.parent.mkdir(parents=True, exist_ok=True)
             build_distribution(side)
             side.state.mkdir()

@@ -1,3 +1,5 @@
-# 反馈与讨论
+# 交流群
 
-使用问题、故障报告和功能建议都可以发到[本项目的 Issues](https://github.com/namei32/akashic/issues)。报告故障时，请附上运行环境、复现步骤和去除凭据后的报错信息。
+欢迎加入 akashic Agent QQ 交流群，扫描下面二维码加入。
+
+<img src="./assets/akashic-qq.jpg" alt="akashic Agent QQ 交流群二维码" width="360">

@@ -3,7 +3,7 @@ name: CI
 on:
   workflow_dispatch:
   pull_request:
-  # main 上也跑：既验合并结果，也建缓存——GitHub 只让默认分支的缓存被所有 PR 共享。
+  # main 上永远跑全量：既验合并结果，也持续刷新共享缓存（GitHub 只允许默认分支缓存被所有 PR 共享）。
   push:
     branches: [main]
 
@@ -14,17 +14,18 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
-# 三个 job 并行：Python 检查与回归、前端检查与构建、聊天重连。
-# 依赖安装走缓存：Python 用 uv（保留下载过的 wheel），前端按 package-lock.json 整体缓存 node_modules。
+# Web 构建、类型检查、体积预算与 Chromium 重连回归由官方产品仓执行。
+# 先在纯 Core 上检查宿主，再在一次性 checkout 里验证与固定产品版本的组合。
 jobs:
-  check-and-test:
+  python-lint-type:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 20
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -38,15 +39,28 @@ jobs:
           prune-cache: false
           cache-dependency-glob: |
             requirements*.txt
-            docker/host-runtime/requirements.lock
             sdk/python/pyproject.toml
 
       - name: Install Python dependencies
         run: |
           uv venv .venv --seed --python 3.12
-          awk '/^[A-Za-z0-9_.-]+==/ {print $1}' docker/host-runtime/requirements.lock > "$RUNNER_TEMP/lock-constraints.txt"
-          uv pip install --python .venv -c "$RUNNER_TEMP/lock-constraints.txt" -r requirements-dev.txt -e sdk/python
+          uv pip install --python .venv -r requirements-dev.txt -e sdk/python 'opentelemetry-api<1.46'
           echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
+
+      - name: Lint Python
+        run: .venv/bin/ruff check --output-format github .
+
+      - name: Typecheck Core and SDK without any plugin sources
+        run: |
+          .venv/bin/pyright --level error
+          (cd sdk/python && ../../.venv/bin/pyright src --level error)
+
+      - uses: ./.github/actions/official
+
+      - name: Check contracts against pinned official sources
+        run: |
+          .venv/bin/python scripts/generate_control_schema.py --check
+          .venv/bin/python scripts/check_yoyo_migrations.py --base origin/main
 
       - name: Check Host Bridge generated protocol
         run: |
@@ -54,175 +68,49 @@ jobs:
           uv pip install --python /tmp/akashic-protoc grpcio-tools==1.78.0
           /tmp/akashic-protoc/bin/python scripts/generate_host_bridge_protocol.py --check
 
-      - name: Lint Python
-        run: .venv/bin/ruff check --output-format github .
+      - name: Typecheck integration tests, ledger and release adapters
+        run: .venv/bin/pyright --project pyrightconfig.tests.json --level error
 
-      - name: Check Python
-        run: |
-          .venv/bin/pyright --level error
-          .venv/bin/pyright --project pyrightconfig.tests.json --level error
-          .venv/bin/python scripts/generate_control_schema.py --check
-          python scripts/check_yoyo_migrations.py --base origin/main
+  python-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
-      - name: Check Python SDK
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          prune-cache: false
+          cache-dependency-glob: |
+            requirements*.txt
+            sdk/python/pyproject.toml
+
+      - name: Install Python dependencies
         run: |
-          cd sdk/python
-          ../../.venv/bin/pyright src --level error
+          uv venv .venv --seed --python 3.12
+          uv pip install --python .venv -r requirements-dev.txt -e sdk/python 'opentelemetry-api<1.46'
+          echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
+
+      - name: Exercise installation and migrations without any plugin sources
+        run: |
+          .venv/bin/pytest -q tests/test_migration_runner.py tests/test_plugin_install.py \
+            tests/test_plugin_fresh_root.py tests/test_uninstall_clears_distribution_adoption.py
+
+      - uses: ./.github/actions/official
 
       - name: Run Python regressions
-        timeout-minutes: 35
+        timeout-minutes: 30
         env:
           PYTHONWARNINGS: "ignore:.*AbstractEventLoopPolicy.*:DeprecationWarning"
         run: |
           .venv/bin/pytest -q -n auto tests/
           .venv/bin/python scripts/runtime_diagnostics_scenario.py
-          .venv/bin/python scripts/scenarios/files_codemode_probe.py
-          .venv/bin/python scripts/scenarios/compaction_memory_probe.py
-
-  frontend:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-
-      - name: Restore node_modules
-        id: node-modules
-        uses: actions/cache@v4
-        with:
-          path: node_modules
-          key: node-modules-${{ runner.os }}-node22-${{ hashFiles('package-lock.json') }}
-
-      - name: Install Node dependencies
-        if: steps.node-modules.outputs.cache-hit != 'true'
-        run: npm ci
-
-      - name: Check CSS appearance contract
-        run: npm run check:css-tokens
-
-      - name: Check motion contract
-        run: npm run check:motion
-
-      - name: Run frontend lint
-        run: npm run lint
-
-      - name: Run frontend typecheck
-        run: npm run typecheck
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Set up uv
-        uses: astral-sh/setup-uv@v6
-        with:
-          enable-cache: true
-          prune-cache: false
-          cache-dependency-glob: |
-            requirements*.txt
-            docker/host-runtime/requirements.lock
-            sdk/python/pyproject.toml
-
-      - name: Build frontend and load plugin web modules
-        run: |
-          uv venv .venv --seed --python 3.12
-          awk '/^[A-Za-z0-9_.-]+==/ {print $1}' docker/host-runtime/requirements.lock > "$RUNNER_TEMP/lock-constraints.txt"
-          uv pip install --python .venv -c "$RUNNER_TEMP/lock-constraints.txt" -r requirements.txt -e sdk/python
-          npm run build
-          .venv/bin/python - <<'PY'
-          from pathlib import Path
-          from plugins.ui.web import resolve_web_module
-
-          assert Path("plugins/ui/static/dashboard/index.html").is_file(), "缺少 dashboard 构建产物"
-          assert Path("plugins/akashic_clients/static/chat/chat-app.js").is_file(), "缺少 chat 构建产物"
-          assert Path("plugins/akashic_clients/static/chat/chat-app.build").is_file(), "缺少 chat 构建版本文件"
-          for path in sorted(Path("plugins").glob("*/web_module.js")):
-              resolve_web_module(path.parent, path.name)
-              print(f"Loaded {path}")
-          PY
-
-  chat-reconnect:
-    # 聊天重连行为(短连预算/手动重试/预算重置/stop 帧走新 socket)只能在真实
-    # Chromium + 真实 HTTP/WS 下验证,脚本自带 fixture,独立于 check-and-test 单独成job。
-    # 用 runner 镜像自带的 Chrome，不再每次下载 Chromium。
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-
-      - name: Restore node_modules
-        id: node-modules
-        uses: actions/cache@v4
-        with:
-          path: node_modules
-          key: node-modules-${{ runner.os }}-node22-${{ hashFiles('package-lock.json') }}
-
-      - name: Install Node dependencies
-        if: steps.node-modules.outputs.cache-hit != 'true'
-        run: npm ci
-
-      - name: Verify chat reconnect scenarios
-        run: CHROMIUM_PATH="$(command -v google-chrome)" node frontend/plugins/akashic_clients/chat/src/verify-reconnect.mjs
-
-  browser-probes:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-
-      - name: Restore node_modules
-        id: node-modules
-        uses: actions/cache@v4
-        with:
-          path: node_modules
-          key: node-modules-${{ runner.os }}-node22-${{ hashFiles('package-lock.json') }}
-
-      - name: Install Node dependencies
-        if: steps.node-modules.outputs.cache-hit != 'true'
-        run: npm ci
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Set up uv
-        uses: astral-sh/setup-uv@v6
-        with:
-          enable-cache: true
-          prune-cache: false
-          cache-dependency-glob: |
-            requirements*.txt
-            docker/host-runtime/requirements.lock
-            sdk/python/pyproject.toml
-
-      - name: Install Python deps and build frontend
-        run: |
-          uv venv .venv --seed --python 3.12
-          awk '/^[A-Za-z0-9_.-]+==/ {print $1}' docker/host-runtime/requirements.lock > "$RUNNER_TEMP/lock-constraints.txt"
-          uv pip install --python .venv -c "$RUNNER_TEMP/lock-constraints.txt" -r requirements-dev.txt -e sdk/python
-          npm run build
-
-      - name: Verify web_auth, onboarding and plugin_settings in Chrome
-        run: CHROMIUM_PATH="$(command -v google-chrome)" .venv/bin/python scripts/scenarios/browser_auth_settings_probe.py
-
-      - name: Verify chat, narrow UI and optical alignment in Chrome
-        run: CHROMIUM_PATH="$(command -v google-chrome)" node scripts/scenarios/browser_chat_visual_probe.mjs

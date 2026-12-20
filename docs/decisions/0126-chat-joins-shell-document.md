@@ -2,7 +2,7 @@
 
 - 状态：accepted / implementing
 - 日期：2026-10-19
-- 关联：WEBUI-008、0051（Web UI 由普通插件模块组合）、[0121（工作台标签）](0121-conversation-workbench-tabs.md)、`docs/design/web-ui-plugin-composition.md` §4.4 与 §13.3；参考 DSH `client-plugin-loading-model`
+- 关联：WEBUI-008、0051（Web UI 由普通插件模块组合）、0121（工作台标签）、`docs/design/web-ui-plugin-composition.md` §4.4 与 §13.3；参考 DSH `client-plugin-loading-model`
 
 ## 背景
 
@@ -32,8 +32,9 @@ DSH 的浏览器侧只有一个文档：外壳提供 React、Cordis 与静态 UI
 ## 决定
 
 1. 聊天应用改为 conversation_ui 的普通挂载：`mountChat(host, 宿主接口)`。外壳文档里只保留一份 React，聊天和聊天插件模块都经外壳的
-   import map 取得 `react`、`react-dom`、`@akashic/web-ui-v1` 与 `@akashic/chat-ui-v1`。`mountChat` 本身也是 Host SDK
-   `@akashic/chat-app-v1`：插件 web module 仍只能静态 import Host SDK，conversation_ui 不靠动态加载取得聊天。
+   import map 取得 `react`、`react-dom`、`@akashic/web-ui-v1` 与 `@akashic/chat-ui-v1`。2026-12-12 修订后，`mountChat` 由 conversation_ui 自己的 WebModule 装配，
+   分块和共享样式随模块发布。现有 v3 包可在一个过渡周期内继续按需使用 `@akashic/chat-app-v1`，
+   新消费者通过领域契约和 `ctx.factories` 取组件。具体归属和换代规则见组合设计 §6.1。
 2. 原来的 11 种桥消息改为有类型的宿主接口：宿主到聊天的方向用句柄方法（底栏动作、工具区是否在场、工作台意图与引用），
    聊天到宿主的方向用回调（当前会话、覆盖层、意图请求、底栏动作激活）。主题直接读外壳的 `@akashic/web-ui-v1`，不再同步。
 3. 同一文档里的约束：
@@ -50,6 +51,8 @@ DSH 的浏览器侧只有一个文档：外壳提供 React、Cordis 与静态 UI
       `vite.harness.config.ts` 的独立夹具页面，它同样经 `mountChat` 挂载，只用于本地开发与验收，不发布。
       插件共享运行时的垫片（含 `chat-ui-v1.js`）归外壳的 `frontend/dashboard/public/sdk`。
 5. 插槽与递归挂载两种组合方式继续并存：聊天页是一个插件页面，它的平铺插槽属于这个页面自己的扩展点，不升格为外壳的全局插槽。
+
+6. 有自己的会话来源的空间可用 `@akashic/chat-app-v1` 的 `mountConversationSurface`。传展示用的 Timeline、发送/停止回调和输入栏扩展；共用正式对话正文、工具过程与输入卡。它不向 Core 建会话、写记录或加载原生会话入口插件。运行器发现、会话身份、权限与数据转换仍归空间插件。 共享输入卡不会在点击工具栏的原生表单控件（如 `select`）时把焦点移回消息框。
 
 ## 后果
 

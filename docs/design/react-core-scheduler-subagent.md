@@ -3,7 +3,7 @@
 - 状态：confirmed design；S0～S4 implemented and validated
 - 日期：2026-08-22
 - 决策：[0039](../decisions/0039-react-core-atoms-keep-sources-unprivileged.md)
-- 任务合同：[React Core、Scheduler 与 Subagent 分阶段任务合同](../archive/react-core-scheduler-subagent-task-contract.md)
+- 任务合同：[React Core、Scheduler 与 Subagent 分阶段任务合同](react-core-scheduler-subagent-task-contract.md)
 
 ## 1. 目标与本轮边界
 

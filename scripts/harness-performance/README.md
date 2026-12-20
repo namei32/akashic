@@ -1,7 +1,7 @@
 # Harness 性能回归检测
 
 在 CI 上用开源的 [harness-perf-benchmark](https://github.com/KonghaYao/harness-perf-benchmark) 对比改动前后 akashic 的 harness 性能，
-回答一个问题：**这次改动有没有让 harness 变贵**。结果只报告，不阻塞合并。
+回答一个问题：**这次改动有没有让 harness 变贵**。轻微衰退（3%–15%）仅在 PR 评论提醒；核心指标（CU、CPU、内存、启动段、每轮工具循环）95% 置信区间下界整体衰退超过 15% 或测量失效时，CI 直接标红阻断。
 
 ## 什么是 harness 性能
 
@@ -93,8 +93,8 @@ git worktree add --detach /tmp/ak-base origin/main
 ```
 
 需要 Linux（采样器读 `/proc`）与 bun。被测 HOME 是空目录，但 shell 工具的 `bash -lic` 快照仍会读
-系统级 profile（如 `/etc/profile.d/`）；同一次对比里两侧读到的相同，不影响 A/B 比值。插件从各侧 `HEAD` 提交构建，核心代码运行工作树，
-所以对比未提交的插件改动前要先提交。端口 18457（mock）与 18458（Web）需要空闲。
+系统级 profile（如 `/etc/profile.d/`）；同一次对比里两侧读到的相同，不影响 A/B 比值。宿主发行版来自各侧 `HEAD`，核心代码运行工作树。
+CI 从 `OFFICIAL_REF` 构建一次本地官方发布仓，两侧共用。复现时将 `AKASHIC_EXTRA_REPO` 设为该裸仓绝对路径，未指定时使用在线官方源。端口 18457（mock）与 18458（Web）需要空闲。
 
 ## 文件
 

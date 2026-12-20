@@ -18,7 +18,7 @@
 
 ## 本仓库的开发约定
 
-本仓库的 `origin` 是 `https://github.com/namei32/akashic.git`。日常开发和 PR 以 `main` 为目标分支，`upstream-baseline` 保留用于上游对照。合并使用普通 merge，保留原始提交；启用 [0170](decisions/0170-restore-upstream-self-deploy.md) 的实例通过自部署 Skill 合并 PR 时同样使用普通 `--merge`。
+本仓库的 `origin` 是 `https://github.com/namei32/akashic.git`。日常开发和 PR 以 `main` 为目标分支，`upstream-baseline` 保留用于上游对照。合并使用普通 merge，保留原始提交；启用 [L003](decisions/local/L003-restore-upstream-self-deploy.md) 的实例通过自部署 Skill 合并 PR 时同样使用普通 `--merge`。验证纪律见 [L005](decisions/local/L005-verification-first-static-gates-and-real-probes.md)。
 
 ### 中文提交说明
 
@@ -55,11 +55,6 @@ git worktree add -b codex/<task> ../<task> origin/main
 
 按 TST-001～TST-006 **禁止编写单元测试**，也不把函数级 mock/断言换名放进 scenario 或 E2E。选择能直接观察本次行为的最小验证：真实 CLI/API、浏览器操作、真实组件集成、E2E 或隔离实例中的重放；E2E 是选项，不是所有任务的固定步骤。
 
-按 [0173](decisions/0173-verification-first-static-gates-and-real-probes.md) 推进验证优先的交付纪律：
-- 修复缺陷或加固边界时，优先在未修改基线上通过真实入口或探针复现失败，修改后再用同一探针核对目标结果与受保护状态。
-- 可复用的真实入口、真实浏览器或发行制品探针沉淀为独立场景脚本并接入 CI 或定时流水线，不在 `tests/` 新增单测。
-- 修改 Core 或插件公共合同时，优先采用兼容式两步走（先扩后缩）；确需同步破坏性升级时，在 PR 正文声明 `Extra-Ref: <外置仓分支或提交>` 与外置插件仓适配分支配对联验。
-
 验证既要证明目标达成，也要核对相关受保护结果。持久化改动从真实入口触发，比较既有记录的完整内容、身份和顺序，按风险检查写入尝试、失败和重新加载；新增合法消息不要求整个数据库文件字节不变。只返回成功、行数一致或测试全绿不能证明没有越权改写。使用一次性 workspace、plugin home、config 和 HOME，不能借验证操作正式状态。
 
 本地只运行相关静态检查；完整既有检查由 CI 执行，不要求每次重复整套。
@@ -70,7 +65,7 @@ Computer 镜像只在 main 中的镜像源码变化或手动触发时发布。
 
 | 改动范围 | 本地检查入口 |
 |---|---|
-| Python Lint 与类型 | `.venv/bin/ruff check .` 与 `.venv/bin/pyright --level error`；SDK 用其项目范围 |
+| Python 类型 | `.venv/bin/pyright --level error`；SDK 用其项目范围 |
 | 插件依赖边界 | `python scripts/plugin_boundary.py check --base <base>` |
 | Yoyo 迁移 | `python scripts/check_yoyo_migrations.py --base <base>` |
 | Control / Host Bridge 协议 | 对应 `scripts/generate_control_schema.py --check` / `scripts/generate_host_bridge_protocol.py --check` |

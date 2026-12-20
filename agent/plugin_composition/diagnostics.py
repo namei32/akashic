@@ -1,14 +1,12 @@
 from __future__ import annotations
 
 import asyncio
-import itertools
 import logging
 import math
-import os
 import re
 import secrets
 from contextlib import contextmanager
-from contextvars import ContextVar, Token
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from time import monotonic
 from types import TracebackType
@@ -19,10 +17,6 @@ from core.common.diagnostic_log import log_event
 from core.error_context import current_session_key
 
 _NAME = re.compile(r"^[a-z][a-z0-9_.:-]{0,127}$")
-_VALID_IDENTIFIERS: set[str] = set()
-_VALID_IDENTIFIERS_MAX = 4096
-_OP_PREFIX = secrets.token_hex(4)
-_OP_COUNTER = itertools.count(1)
 _UNITS = frozenset({"bytes", "count", "ratio", "seconds", "tokens"})
 _CURRENT_OPERATION: ContextVar[str | None] = ContextVar(
     "akashic_plugin_diagnostic_operation",
@@ -30,16 +24,6 @@ _CURRENT_OPERATION: ContextVar[str | None] = ContextVar(
 )
 _CONTEXT_SEAL = object()
 _logger = logging.getLogger("akashic.plugin.diagnostics")
-
-
-def _reset_op_id_after_fork() -> None:
-    global _OP_PREFIX, _OP_COUNTER
-    _OP_PREFIX = secrets.token_hex(4)
-    _OP_COUNTER = itertools.count(1)
-
-
-if hasattr(os, "register_at_fork"):
-    os.register_at_fork(after_in_child=_reset_op_id_after_fork)
 
 ObservationKind = Literal["entrypoint", "internal"]
 
@@ -102,12 +86,6 @@ class _PluginDiagnosticContext:
 class PluginOperation:
     """Record one nested plugin operation without owning its control flow."""
 
-    __slots__ = (
-        "plugin_id", "generation_id", "fiber", "operation", "observation_kind",
-        "plugin_entrypoint", "operation_id", "parent_operation_id",
-        "_started_at", "_finished",
-    )
-
     def __init__(
         self,
         *,
@@ -124,7 +102,7 @@ class PluginOperation:
         self.operation = _identifier(operation, "operation")
         self.observation_kind = observation_kind
         self.plugin_entrypoint = plugin_entrypoint
-        self.operation_id = f"{_OP_PREFIX}{next(_OP_COUNTER):08x}"
+        self.operation_id = secrets.token_hex(8)
         self.parent_operation_id = _CURRENT_OPERATION.get() or ""
         self._started_at: float | None = None
         self._finished = False
@@ -135,7 +113,7 @@ class PluginOperation:
         if self._started_at is not None:
             raise RuntimeError("plugin operation 已经开始")
         self._started_at = monotonic()
-        _emit_operation(self, "plugin.operation.start", outcome="started")
+        _emit_operation(self, "start", outcome="started")
         return self
 
     @contextmanager
@@ -159,19 +137,19 @@ class PluginOperation:
             raise RuntimeError("plugin operation 已经结束")
         self._finished = True
         if isinstance(error, asyncio.CancelledError):
-            event = "plugin.operation.cancelled"
+            event = "cancelled"
             outcome = "cancelled"
             level = logging.INFO
         elif error is not None and client_error:
-            event = "plugin.operation.done"
+            event = "done"
             outcome = "invalid_request"
             level = logging.WARNING
         elif error is not None:
-            event = "plugin.operation.error"
+            event = "error"
             outcome = "error"
             level = logging.ERROR
         else:
-            event = "plugin.operation.done"
+            event = "done"
             outcome = "success"
             level = logging.INFO
         _emit_operation(
@@ -186,8 +164,6 @@ class PluginOperation:
 
 
 class _OperationContext:
-    __slots__ = ("_operation", "_client_errors", "_token")
-
     def __init__(
         self,
         operation: PluginOperation,
@@ -196,11 +172,12 @@ class _OperationContext:
     ) -> None:
         self._operation = operation
         self._client_errors = client_errors
-        self._token: Token[str | None] | None = None
+        self._binding: ContextManager[None] | None = None
 
     def __enter__(self) -> PluginOperation:
         _ = self._operation.start()
-        self._token = _CURRENT_OPERATION.set(self._operation.operation_id)
+        self._binding = self._operation.bind()
+        self._binding.__enter__()
         return self._operation
 
     def __exit__(
@@ -209,10 +186,9 @@ class _OperationContext:
         error: BaseException | None,
         traceback: TracebackType | None,
     ) -> Literal[False]:
-        _ = (error_type, traceback)
-        assert self._token is not None
-        _CURRENT_OPERATION.reset(self._token)
-        self._token = None
+        _ = traceback
+        assert self._binding is not None
+        _ = self._binding.__exit__(error_type, error, traceback)
         client_error = error is not None and bool(self._client_errors) and isinstance(error, self._client_errors)
         self._operation.finish(error, client_error=client_error)
         return False
@@ -220,8 +196,6 @@ class _OperationContext:
 
 class CorePluginDiagnostics:
     """Expose bounded plugin-owned diagnostics with Core-assigned identity."""
-
-    __slots__ = ("_plugin_id", "_generation_id", "_fiber")
 
     def __init__(
         self,
@@ -354,7 +328,7 @@ def plugin_entrypoint(
 
 def _emit_operation(
     operation: PluginOperation,
-    event: str,
+    terminal: str,
     *,
     outcome: str,
     duration_ms: float | None = None,
@@ -362,8 +336,6 @@ def _emit_operation(
     client_error: bool = False,
     level: int = logging.INFO,
 ) -> None:
-    if not _logger.isEnabledFor(level):
-        return
     fields: dict[str, object] = {
         "plugin_id": operation.plugin_id,
         "generation_id": operation.generation_id,
@@ -373,8 +345,6 @@ def _emit_operation(
         "parent_operation_id": operation.parent_operation_id,
         "observation_kind": operation.observation_kind,
         "outcome": outcome,
-        "session_id": current_session_key.get() or "",
-        "turn_id": running_turn_id.get(),
     }
     if operation.plugin_entrypoint:
         fields["plugin_entrypoint"] = operation.plugin_entrypoint
@@ -385,17 +355,16 @@ def _emit_operation(
         if not isinstance(error, asyncio.CancelledError) and not client_error:
             # finish 也可能在 except 之外调用，必须保留传入异常的原始栈。
             fields["exc_info"] = (type(error), error, error.__traceback__)
-    try:
-        log_event(_logger, level, event, **cast(Any, fields))
-    except Exception:
-        return
+    _safe_log_event(
+        level,
+        f"plugin.operation.{terminal}",
+        **fields,
+    )
 
 
 def _safe_log_event(level: int, event: str, **fields: object) -> None:
     """Keep a broken diagnostic sink outside plugin business semantics."""
 
-    if not _logger.isEnabledFor(level):
-        return
     try:
         log_event(
             _logger,
@@ -410,19 +379,15 @@ def _safe_log_event(level: int, event: str, **fields: object) -> None:
 
 
 def _identifier(value: object, field: str) -> str:
-    if isinstance(value, str) and value in _VALID_IDENTIFIERS:
-        return value
     text = _text(value, field)
     if _NAME.fullmatch(text) is None:
         raise ValueError(f"{field} 无效: {text}")
-    if len(_VALID_IDENTIFIERS) < _VALID_IDENTIFIERS_MAX:
-        _VALID_IDENTIFIERS.add(text)
     return text
 
 
 def _text(value: object, field: str) -> str:
     if not isinstance(value, str):
         raise TypeError(f"{field} 必须是字符串")
-    if not value or value[0].isspace() or value[-1].isspace():
+    if not value or value.strip() != value:
         raise ValueError(f"{field} 必须是非空且无首尾空白的字符串")
     return value

@@ -1,10 +1,6 @@
 # Akashic Agent 项目阅读索引
 
-上游自部署及切换前提见 [0170](decisions/0170-restore-upstream-self-deploy.md)；已启用的受保护实例沿
-[0169 · 独立发布权](decisions/0169-publisher-authority-is-independent.md) 核对其当前宿主边界。
-
-本分支的 Core、extra 与镜像来源以 [0168 · 个人源码与发布归属](decisions/0168-namei-owns-release-sources.md)
-为准。涉及来源接管时，先读该勘误；历史 fleet 清单不能替代当前实例盘点。
+上游自部署及切换前提见 [L003](decisions/local/L003-restore-upstream-self-deploy.md)；本分支的纯底座、`akashic-plugins` 与镜像来源以 [L001 · 个人源码与发布归属](decisions/local/L001-namei-owns-release-sources.md) 为准。本仓库独有决策统一收口在 `docs/decisions/local/`（避免与上游四位编号冲突），验证防线见 [L005](decisions/local/L005-verification-first-static-gates-and-real-probes.md)。
 
 每个新会话先读本文件，再沿相关入口核对需求、决定和真实实现。索引只负责路由；执行步骤见 [WORKFLOW.md](WORKFLOW.md)。
 
@@ -19,7 +15,7 @@
 
 用户当前明确指令决定本次授权范围；`projectneed.md` 定义长期语义，accepted 决策说明理由，后续勘误优先于被替代记录。代码证明现状，不能反推用户意图。发现冲突先说明当前行为、既定要求与影响，不自行挑选或改写规格。proposed 设计、历史会话与 `_handbook/` 只提供线索。
 
-历史设计中的评审模型、Gate、单测和任务表格不再定义开发流程；按 [0083](decisions/0083-short-workflow-preserves-design-intent.md) 与 [0173](decisions/0173-verification-first-static-gates-and-real-probes.md) 使用当前 WORKFLOW。历史产品约束仍须按其有效决策核对。
+历史设计中的评审模型、Gate、单测和任务表格不再定义开发流程；按 [0083](decisions/0083-short-workflow-preserves-design-intent.md) 使用当前 WORKFLOW。历史产品约束仍须按其有效决策核对。
 
 ## 2. 文档各自回答什么
 
@@ -32,7 +28,6 @@
 | [design/](design/) | 问题级调用链、迁移、失败与验收；先看状态和勘误 |
 | [writing-rules.md](writing-rules.md) | 文档如何维护；改文档时读取 |
 | [templates/](templates/) | 复杂任务与交接按需使用，不是每次必填表 |
-| [archive/](archive/) | 已完工的历史单次任务合同，仅备查背景，默认无需读取 |
 
 ## 3. 按行为选择阅读路径
 
@@ -40,36 +35,35 @@
 
 | 涉及的行为或状态 | 需求与设计入口 | 真实实现入口 |
 |---|---|---|
-| 窗口、摘要、裁切、历史加载、重试 | CTX、SES-005 → [0002](decisions/0002-context-reduction-is-a-nondestructive-projection.md) → [0030](decisions/0030-session-context-compaction-ledger.md)、[0095 安全批次](decisions/0095-context-compaction-uses-settled-batches.md)、[0157 后台空闲摘要](decisions/0157-background-idle-compaction.md)、[0134 精确覆盖](decisions/0134-compaction-covers-message-identities.md)、[0172 边界与空洞覆盖](decisions/0172-summary-coverage-boundary.md)、[上下文设计](design/session-context-compaction-ledger.md) | `plugins/context/`、`plugins/compaction/`、`plugins/ledger/` |
+| 窗口、摘要、裁切、历史加载、重试 | CTX、SES-005 → [0002](decisions/0002-context-reduction-is-a-nondestructive-projection.md) → [0030](decisions/0030-session-context-compaction-ledger.md)、[0095 安全批次](decisions/0095-context-compaction-uses-settled-batches.md)、[0157 后台空闲摘要](decisions/0157-background-idle-compaction.md)、[0134 精确覆盖](decisions/0134-compaction-covers-message-identities.md)、[上下文设计](design/session-context-compaction-ledger.md) | `plugins/context/`、`plugins/compaction/`、`plugins/ledger/` |
 | Prompt 人格、提醒与主动消息上下文 | CTX、PRM → [0096 稳定提醒位置](decisions/0096-context-reminders-keep-their-first-position.md)、[人格设计](design/veda-persona.md) | `plugins/context/`、`plugins/models/`、`plugins/prompt/`、extra 仓库 `plugins/watch/` |
 | 工具结果全文、旧回读 | CTX-008 → [0090](decisions/0090-tool-results-stay-visible.md) | `plugins/content_view/`、`plugins/models/` |
-| Message、Turn、来源、回复和送达 | SES、OUT → [消息设计](design/0902-reviewed-v4.md)、[故障恢复](design/interrupt-and-fault-model.md)、[生成恢复与重试上限](decisions/0092-model-generation-recovers-until-output.md)、[0100 工具按轮恢复](decisions/0100-message-tool-calls-recover-at-turn-granularity.md)、[回复预算与截断](decisions/0089-reply-output-budget-includes-reasoning.md) | `plugins/ledger/`、`plugins/sources/`、`plugins/reply/`、`plugins/delivery/` |
+| Message、Turn、来源、回复和送达 | SES、OUT → [消息设计](design/0902-reviewed-v4.md)、[故障恢复](design/interrupt-and-fault-model.md)、[生成恢复与重试上限](decisions/0092-model-generation-recovers-until-output.md)、[0097 请求增量](decisions/0097-request-deltas-belong-to-one-react-run.md)、[回复预算与截断](decisions/0089-reply-output-budget-includes-reasoning.md) | `plugins/ledger/`、`plugins/sources/`、`plugins/reply/`、`plugins/delivery/` |
 | 同 Turn 输入、打断、撤销 | SES、CTRL → [0025](decisions/0025-codex-style-same-turn-input.md)、[同 Turn 设计](design/codex-style-same-turn-input.md) | `plugins/conversation/`、`plugins/turn_projection/` |
 | 后台任务、异步回调与完成通知 | SES、OUT → [0113](decisions/0113-background-job-notices.md) | `plugins/jobs/`、`plugins/shell/shell.py`、`plugins/host_execution/process_runtime.py` |
 | 会话标题、自动命名和手动改名 | SES-012 → [0087](decisions/0087-session-title-override.md)、[0101](decisions/0101-first-message-session-title.md) | extra 仓库 `plugins/session_title/`、`plugins/ledger/log.py` |
 | 元数据与旧执行恢复 | SES-009 → [0060](decisions/0060-message-plugin-metadata.md)、[0061](decisions/0061-archive-stopped-legacy-executions.md) | `plugins/ledger/contract.py`、`agent/migrations/` |
 | Akasha、Project scope、学习与重建 | MEM、SES-010 → [0073](decisions/0073-session-scope-routes-akasha-graphs.md)、[在线与重放](design/akasha-v2-runtime-migration.md)、[成本优化](design/akasha-memory-cost.md) | extra 仓库 `plugins/akasha/`、extra 仓库 `plugins/projects/` |
-| Markdown 记忆与 consolidation | MEM → [0052](decisions/0052-compaction-and-markdown-memory-are-ordinary-plugins.md)、[0116 超额剪枝](decisions/0116-markdown-budget-pruning.md)、[插件化设计](archive/compaction-markdown-memory-plugin-task-contract.md) | extra 仓库 `plugins/markdown_memory/`、`plugins/compaction/` |
-| Default Memory 与三层记忆检索 | MEM → [0171 三层架构与关闭默认 HyDE](decisions/0171-default-memory-three-tier-and-hyde-cutoff.md) | `plugins/default_memory/` |
+| Markdown 记忆与 consolidation | MEM → [0052](decisions/0052-compaction-and-markdown-memory-are-ordinary-plugins.md)、[0116 超额剪枝](decisions/0116-markdown-budget-pruning.md)、[插件化设计](design/compaction-markdown-memory-plugin-task-contract.md) | extra 仓库 `plugins/markdown_memory/`、`plugins/compaction/` |
 | 插件安装、卸载、热更新、generation | PLG → [0072](decisions/0072-single-graph-local-plugin-updates.md)、[单图设计](design/issue-750-plugin-publication-simplification.md) | `agent/plugins/`、`agent/plugin_composition/` |
-| 能力、owner、Core 与插件边界 | PLG、CAP → [0065](decisions/0065-plugin-boundary-checks-do-not-grant-core-ownership.md)、[能力手册](design/plugin-v3-capabilities.md)、[Issue 766](design/issue-766-orthogonal-capabilities.md)、[0102 插件服务与合同](decisions/0102-plugin-owned-services-and-public-contracts.md)、[0104 公共编码](decisions/0104-public-codecs-without-ui-runtime.md) | 各插件 `plugins/<name>/contract.py`、`agent/plugin_composition/`、`plugin_boundary.toml` |
+| 能力、owner、Core 与插件边界 | PLG、CAP → [0065](decisions/0065-plugin-boundary-checks-do-not-grant-core-ownership.md)、[能力手册](design/plugin-v3-capabilities.md)、[Issue 766](design/issue-766-orthogonal-capabilities.md)、[0102 插件服务与合同](decisions/0102-plugin-owned-services-and-public-contracts.md)、[0104 公共编码](decisions/0104-public-codecs-without-ui-runtime.md) | `agent/plugin_contracts/`、`agent/plugin_composition/`、`plugin_boundary.toml` |
 | Skill、MCP、进程和 Workload | PLG-017 → [0094](decisions/0094-plugin-runtime-uses-installed-files.md)、[普通资源 provider](design/plugin-resource-providers.md)、[0053](decisions/0053-plugins-declare-managed-workloads.md) | 插件源码与正式安装链；`agent/plugin_composition/` |
-| 值班、Scheduler、Subagent | PRO、SCH、SES → [0039](decisions/0039-react-core-atoms-keep-sources-unprivileged.md)、[React Core 设计](design/react-core-scheduler-subagent.md)、[0149 值班取代 Wake](decisions/0149-watch-replaces-wake.md) | extra 仓库 `plugins/watch/`、extra 仓库 `plugins/scheduler/`、extra 仓库 `plugins/subagent/` |
-| 事件来源、值班 | PRO → [0149](decisions/0149-watch-replaces-wake.md)、[0150](decisions/0150-sources-have-one-event-entry.md)、[0151](decisions/0151-watch-closes-every-loop.md)、[0152](decisions/0152-watch-speaks-at-the-right-moment.md)、[0153](decisions/0153-watch-panel.md)、[0154](decisions/0154-watch-reshapes-its-own-sources.md)、[0156](decisions/0156-watch-observations-carry-over.md)、[0158](decisions/0158-watch-prompts-state-agnostic.md)、[0159](decisions/0159-watch-act-without-asking.md)、[0160](decisions/0160-watch-panel-ledger.md)、[0161](decisions/0161-watch-trail.md)、[0162](decisions/0162-watch-places-to-sources.md)、[0164](decisions/0164-watch-timeline.md)、[0165](decisions/0165-watch-dream.md)、[个人生活事件接入](design/watch-personal-life-events.md) | extra 仓库 `plugins/watch/`、`plugins/phone_use/` |
+| 值班、Scheduler、Subagent | PRO、SCH、SES → [0039](decisions/0039-react-core-atoms-keep-sources-unprivileged.md)、[React Core 设计](design/react-core-scheduler-subagent.md)、[0149 值班取代 Wake](decisions/0149-watch-replaces-wake.md) | extra 仓库 `plugins/watch/`、`plugins/drift/`、extra 仓库 `plugins/scheduler/`、extra 仓库 `plugins/subagent/` |
+| 事件来源、值班 | PRO → [0149](decisions/0149-watch-replaces-wake.md)、[0150](decisions/0150-sources-have-one-event-entry.md)、[0151](decisions/0151-watch-closes-every-loop.md)、[0152](decisions/0152-watch-speaks-at-the-right-moment.md)、[0153](decisions/0153-watch-panel.md)、[0154](decisions/0154-watch-reshapes-its-own-sources.md) | extra 仓库 `plugins/watch/` |
 | Channel、持久接纳、Host boot 身份 | RUN-003、AKC → [Channel 归属](design/channel-resource-ownership.md)、[durable inbound](design/plugin-v3-durable-inbound-host-contract.md) | `plugins/ledger/`、`plugins/channels/` |
 | 模型配置、选择、凭据、onboarding | RUN-005～RUN-012、ONB → [0078](decisions/0078-plugin-config-and-onboarding-ownership.md)、[引导设计](design/plugin-onboarding-projection.md)、[模型选择](design/model-user-disable.md)、[Gemini 原生接口](https://github.com/namei32/akashic-plugins/blob/main/plugins/gemini/README.md) | `plugins/models/`、`plugins/onboarding/`、Provider 插件 |
 | Web 或插件 UI、Android Shell | WEBUI、MOB、AKC → [packages/akashic-theme/design.md](../packages/akashic-theme/design.md)（修改前必读）、[0076](decisions/0076-android-shell-retires-legacy-mobile-stack.md)、[Shell 合同](design/android-shell-experiment.md) | `frontend/**/src`、`plugins/akashic_clients/`；不编辑生成 bundle |
-| 聊天交互图、可视化附件 | WEBUI、SES-006、PLG → [0117](decisions/0117-visuals-are-message-attachments.md)、[Visuals](https://github.com/namei32/akashic-plugins/blob/main/plugins/visuals/README.md) | extra 仓库 `plugins/visuals/` 与 `frontend/plugins/visuals/src` |
+| 聊天交互图、可视化附件 | WEBUI、SES-006、PLG → [0117](decisions/0117-visuals-are-message-attachments.md)、[Visuals](https://github.com/namei32/akashic-plugins/blob/main/plugins/visuals/README.md) | extra 仓库 `plugins/visuals/`、`frontend/plugins/visuals/src` |
 | Web 窄屏、布局、导航和插件组合 | WEBUI → [窄屏设计](design/web-narrow-reading.md)、[Web 组合](design/web-ui-plugin-composition.md)、[纸张品牌](design/akashic-paper-brand-system.md)、[信息密度判定](design/information-density.md)、[0142 配色选择](decisions/0142-theme-families-and-palette-rules.md) → [0144 纸感替换](decisions/0144-paper-uses-the-corrected-palette.md) | `frontend/**/src`、`plugins/conversation_ui/` |
 | 启动、停止、自重启 | RUN-001～RUN-004 → [Supervisor 设计](design/linux-supervisor-safe-self-restart.md)、[产品启动](design/product-startup.md) | `main.py`、`agent/supervisor.py`、`agent/restart.py` |
 | Project 目录、Session cwd、AGENTS | SES-011、SH-004、CTX-009 → [0085](decisions/0085-project-default-and-session-working-directory.md)、[目录设计](design/project-working-directory.md) | extra 仓库 `plugins/projects/`、`plugins/working_directory/`、`plugins/ledger/contract.py` |
 | Shell、PTY、进程续接 | SH → [0014](decisions/0014-shell-uses-unified-execution.md)、[Shell 设计](design/unified-shell-execution.md) | `plugins/shell/`、`plugins/host_execution/process_runtime.py` |
-| 容器、Host Bridge、Computer | RUN-013～RUN-016、PLG-017 → [0084](decisions/0084-computer-keeps-identity-without-an-idle-desktop.md)、[0088](decisions/0088-computer-streams-h264-over-dashboard-websocket.md) → [0092](decisions/0092-computer-viewing-and-control.md) → [0123](decisions/0123-computer-is-one-browser.md)、[一个浏览器](design/computer-one-browser.md) → [显示验收](design/computer-h264-display.md)、[0075](decisions/0075-host-bridge-runtime-recovery.md)、[Bridge 协议](design/host-bridge-protocol-v2.md)、[低延迟传输](decisions/0098-host-bridge-reuses-protobuf-socket.md)、[Computer 合同](archive/computer-plugin-workload-task-contract.md) | `docker/`、`agent/plugin_composition/`、正式 Controller |
+| 容器、Host Bridge、Computer | RUN-013～RUN-016、PLG-017 → [0084](decisions/0084-computer-keeps-identity-without-an-idle-desktop.md)、[0088](decisions/0088-computer-streams-h264-over-dashboard-websocket.md) → [0092](decisions/0092-computer-viewing-and-control.md) → [0123](decisions/0123-computer-is-one-browser.md)、[一个浏览器](design/computer-one-browser.md) → [显示验收](design/computer-h264-display.md)、[0075](decisions/0075-host-bridge-runtime-recovery.md)、[Bridge 协议](design/host-bridge-protocol-v2.md)、[低延迟传输](decisions/0098-host-bridge-reuses-protobuf-socket.md)、[Computer 合同](design/computer-plugin-workload-task-contract.md) | `docker/`、`agent/plugin_composition/`、正式 Controller |
 | 部署、升级、备份、恢复 | MIG、BAK → [0082](decisions/0082-distribution-owned-plugin-composition.md)、[0091](decisions/0091-shell-self-deployment.md)、[部署手册](design/operator-deployment.md)、[hua-home 事实入口](design/hua-home-plugin-runtime-source-of-truth.md) | `scripts/install-akashic.sh`、`scripts/akashic_release/` |
 | Workspace、配置、迁移与数据清理 | STA、WSP、MIG → [状态地图](design/persistence-state-map.md)、[0066](decisions/0066-yoyo-current-baseline.md)、[Yoyo 手册](design/git-migration-authoring.md)、[宿主清理与 VACUUM](design/wave3-host-cleanup-and-vacuum.md) | 相应状态 owner、`migrations/`、`bootstrap/init_workspace.py`、`scripts/maintain_sqlite_vacuum.py` |
 | 事件循环、执行资源与阻塞 | ERR、RUN → [执行边界](design/event-loop-isolation.md)、[0103 进程生命周期](decisions/0103-processes-follow-provider-lifetime.md) | 实际 owner 的调用路径与运行证据 |
-| 内存、运行诊断与可选外部监控 | PLG-015 → [本地诊断](decisions/0119-local-runtime-diagnostics.md) → [仅面向运维](decisions/0120-runtime-diagnostics-is-operations-only.md)、[接口与限制](../plugins/runtime_diagnostics/README.md) | `plugins/runtime_diagnostics/` |
-| 安全边界、benchmark | SEC、TST → [0173 验证优先与真实探针](decisions/0173-verification-first-static-gates-and-real-probes.md)、[安全设计](design/security-scan-edge-cases.md)、[benchmark 诊断](spark/2026-07-30-agent-benchmark-diagnostic-loop-design.md) | 对应真实边界与隔离场景 |
+| 内存、运行诊断与可选外部监控 | PLG-015 → [本地诊断](decisions/0119-local-runtime-diagnostics.md)、[接口与限制](../plugins/runtime_diagnostics/README.md) | `plugins/runtime_diagnostics/`、`frontend/plugins/runtime_diagnostics/src/` |
+| 安全边界、benchmark | SEC、TST → [安全设计](design/security-scan-edge-cases.md)、[benchmark 诊断](spark/2026-07-30-agent-benchmark-diagnostic-loop-design.md) | 对应真实边界与隔离场景 |
 | 新产品方向 | [路线草案](design/akashic-future-roadmap-issue-drafts.md) → 对应现行需求；草案不是实现授权 | 按已批准范围定位 |
 
 Session 与 Models 提交的故障保证见 [0099 WAL NORMAL](decisions/0099-ledger-commits-use-wal-normal.md)；工具与送达恢复仍沿原 owner 协议。
@@ -98,7 +92,7 @@ checkout 的可执行入口。当前 CI 入口以 WORKFLOW 和工作流源码为
 
 涉及消息、记忆、附件、配置、凭据、调度、plugin-data，或裁切、压缩、重建、同步、迁移、覆盖、卸载、删除时，先读 [持久化状态地图](design/persistence-state-map.md) 的相关对象及其勘误，再按 STA-003 核对本次增、改、减与恢复方式。地图中的推断和未知不能充当删除依据。
 
-Git worktree 保存源码、测试和项目文档；Akashic `<workspace>` 保存运行数据。切分支、删源码或清理 worktree 不授权改变后者。插件 cache 和 workspace 软链接不是源码编辑入口；外置插件按 [0167](decisions/0167-plugins-ship-from-extra.md) 与 [0168](decisions/0168-namei-owns-release-sources.md) 由官方 extra 仓库（`namei32/akashic-plugins`，含已并入的 Feed 与个人插件）及部署清单固定的来源维护，回到对应源码仓库并通过正式安装链验证；历史 fleet 清单、本地旧目录和旧部署快照不能扩充范围。实例取证见 [hua-home 事实入口](design/hua-home-plugin-runtime-source-of-truth.md)。
+Git worktree 保存源码、测试和项目文档；Akashic `<workspace>` 保存运行数据。切分支、删源码或清理 worktree 不授权改变后者。插件 cache 和 workspace 软链接不是源码编辑入口；外置插件只以 [fleet 当前清单](https://github.com/kachofugetsu09/akashic-fleet) 为维护范围，再回到对应源码仓库并通过正式安装链验证；本地历史目录和旧部署快照不能扩充范围。取证规则见 [hua-home 事实入口](design/hua-home-plugin-runtime-source-of-truth.md)。
 
 ## 5. 维护本索引
 

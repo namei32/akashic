@@ -15,7 +15,7 @@ Akashic 可以采用 Cordis 的 service、typed event、effect、fiber 和配置
 
 本设计保留现有插件发布语义：候选隔离、父 Turn 授权、stable/latest 内部双快照、generation lease、领域 oracle、自动提交或丢弃。Cordis 负责挂载、依赖等待和可逆注册，不取得插件代码晋升、持久数据恢复或外部效果回滚的所有权。
 
-本设计同时作为迁移前的能力基线与验收方法。维护者已批准第一阶段组合内核和实验插件，边界见[0036](../decisions/0036-plugin-composition-keeps-promotion-owner.md)与[任务合同](../archive/plugin-composition-kernel-task-contract.md)。第一阶段不批准以下动作：
+本设计同时作为迁移前的能力基线与验收方法。维护者已批准第一阶段组合内核和实验插件，边界见[0036](../decisions/0036-plugin-composition-keeps-promotion-owner.md)与[任务合同](plugin-composition-kernel-task-contract.md)。第一阶段不批准以下动作：
 
 - 不修改当前正式 runtime、workspace、plugin-data 或插件 manifest。
 - 不把当前安装缓存当成可编辑源码。

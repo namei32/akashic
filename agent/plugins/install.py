@@ -1,14 +1,17 @@
 from __future__ import annotations
 
+import fcntl
+import hashlib
 import os
 import json
 import re
 import shutil
 import subprocess
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import cast
 from uuid import uuid4
 
@@ -19,8 +22,10 @@ from agent.plugins.python_environment import (
     ENVIRONMENT_FILE, INPROCESS_KEY, OfflineWheels, PythonEnvironments, inprocess_runtime,
 )
 from agent.plugins.reload_journal import ReloadJournal
-from agent.plugins.distribution_sources import distribution_plugin_sources, read_distribution_adoption
-from agent.plugins.extra_repo import is_official_repo, same_origin as same_origin
+from agent.plugins.distribution_sources import (
+    distribution_plugin_sources, orphaned_adoption_ids, read_distribution_adoption, release_orphaned_adoption,
+)
+from agent.plugins.extra_repo import git_env, is_official_repo, same_origin as same_origin
 from agent.plugins.source_resolver import ResolvedPluginSource
 from agent.plugins.files import sync_directory
 from agent.plugins.input_preparation import check_plugin_source, read_initial_config
@@ -31,7 +36,6 @@ from agent.plugins.artifacts import (
     relative_artifact_pointer,
     write_pointers,
 )
-from agent.plugins.package_index import FIRST_INSTALL_PENDING
 from agent.plugins.manifest import (
     ensure_workspace_plugin_data_dir,
     installed_plugin_ids,
@@ -148,7 +152,6 @@ def install_git_plugin(
     takeover: frozenset[str] = frozenset(),
     reject_pending_migrations: bool = False,
     dependency_batch: DependencyBatch | None = None,
-    prefetched_root: Path | None = None,
 ) -> PluginInstallResult:
     home = (plugins_home or plugins_root()).resolve(strict=False)
     journal = ReloadJournal(workspace)
@@ -188,16 +191,13 @@ def install_git_plugin(
         dir=marketplace_root, prefix="clone-"
     ) as clone_dir:
         clone_root = Path(clone_dir)
-        if prefetched_root is not None and not sparse:
-            _ = shutil.copytree(prefetched_root, clone_root, dirs_exist_ok=True)
-            set_artifact_origin(clone_root, source)
-        else:
-            _clone_git_source(
-                source=source,
-                destination=clone_root,
-                ref_name=ref_name,
-                sparse_paths=sparse,
-            )
+        _clone_git_source(
+            source=source,
+            destination=clone_root,
+            ref_name=ref_name,
+            sparse_paths=sparse,
+            plugins_home=home,
+        )
         _validate_source_tree(clone_root)
         source_revision = _run_git(["rev-parse", "HEAD"], cwd=clone_root)
         if re.fullmatch(r"[0-9a-f]{40}", source_revision) is None:
@@ -216,65 +216,54 @@ def install_git_plugin(
             reserved_ids=reserved_ids,
             takeover=takeover,
             source=source,
+            plugins_home=home,
         )
+        # 部署清单的显式接管由发布器统一改写归属；普通安装在写 cache 前撤下同身份的孤立历史条目。
+        if f"{plugin_name}@{marketplace}" not in takeover:
+            _ = release_orphaned_adoption(workspace, home, f"{plugin_name}@{marketplace}")
         # 只有实例运行中的在线调用方要求拒绝；离线安装放行，新迁移由下次启动的 runner 执行。
-        # 首装窗口里并入了起点时，安装没有提交就还原：失败的尝试不能替以后的版本宣告“无须迁移”。
-        adopted = (_reject_pending_migrations(workspace, clone_root, plugin_name, marketplace, cache_root / plugin_name)
-                   if reject_pending_migrations else None)
+        if reject_pending_migrations:
+            _reject_pending_migrations(workspace, clone_root, plugin_name, marketplace)
+        plugin_version = _validate_path_segment(
+            static_manifest.version,
+            "插件 version",
+        )
+        previous_enabled = choices.get(f"{plugin_name}@{marketplace}")
+        activation = _activate_plugin_version(
+            plugin_name=plugin_name,
+            plugin_version=plugin_version,
+            static_manifest=static_manifest,
+            marketplace=marketplace,
+            clone_root=clone_root,
+            cache_root=cache_root,
+            data_root=workspace.resolve(strict=False) / "plugin-data",
+            workspace=workspace,
+            source_revision=source_revision,
+            refresh_existing_artifact=refresh_existing_artifact,
+            journal=journal, update_id=update_id,
+            previous_enabled=previous_enabled,
+            offline_wheels=offline_wheels,
+            dependency_batch=dependency_batch,
+        )
+        plugin_id = f"{plugin_name}@{marketplace}"
         try:
-            plugin_version = _validate_path_segment(
-                static_manifest.version,
-                "插件 version",
-            )
-            previous_enabled = choices.get(f"{plugin_name}@{marketplace}")
-            activation = _activate_plugin_version(
-                plugin_name=plugin_name,
-                plugin_version=plugin_version,
-                static_manifest=static_manifest,
-                marketplace=marketplace,
-                clone_root=clone_root,
-                cache_root=cache_root,
-                data_root=workspace.resolve(strict=False) / "plugin-data",
-                workspace=workspace,
-                source_revision=source_revision,
-                refresh_existing_artifact=refresh_existing_artifact,
-                journal=journal, update_id=update_id,
-                previous_enabled=previous_enabled,
-                offline_wheels=offline_wheels,
-                dependency_batch=dependency_batch,
-            )
-            plugin_id = f"{plugin_name}@{marketplace}"
-            try:
-                # 2. 安装在当前 workspace 显式启用，其他 workspace 的选择不变。
-                _ = set_plugin_choice(workspace, plugin_id, enabled=True)
-            except BaseException:
-                activation.rollback()
-                raise
-            journal.commit_update(update_id)
+            # 2. 安装在当前 workspace 显式启用，其他 workspace 的选择不变。
+            _ = set_plugin_choice(workspace, plugin_id, enabled=True)
         except BaseException:
-            if adopted is not None:
-                from agent.migrations.runner import replace_workspace_baseline
-                replace_workspace_baseline(workspace, adopted)
+            activation.rollback()
             raise
+        journal.commit_update(update_id)
     return activation.result
 
 
 # 官方来源的新制品带有未执行迁移时拒绝换代：在线实例不跑迁移，须走停机部署或启动。
-# 例外只在首装挑选窗口（无人值守首装留下的标记还在，见 FIRST_INSTALL_PENDING）：workspace 刚建好、扩展包只来自这次挑选，
-# 从没装过的插件（没有稳定制品、没有数据目录）不可能有旧数据，迁移并入新建起点后照常安装。返回并入前的起点供失败还原。
-def _reject_pending_migrations(
-    workspace: Path, clone_root: Path, plugin_name: str, marketplace: str, plugin_base: Path,
-) -> tuple[str, ...] | None:
-    from agent.migrations.runner import adopt_fresh_plugin_migrations, pending_artifact_migrations
+def _reject_pending_migrations(workspace: Path, clone_root: Path, plugin_name: str, marketplace: str) -> None:
+    from agent.migrations.runner import pending_artifact_migrations
 
     source = ResolvedPluginSource(clone_root, "installed", marketplace, plugin_name)
     pending = pending_artifact_migrations(workspace, source)
     if not pending:
         return None
-    fresh = ((workspace / FIRST_INSTALL_PENDING).exists() and read_pointers(plugin_base) is None
-             and not workspace_plugin_data_dir(workspace, plugin_name, marketplace).exists())
-    if fresh and (previous := adopt_fresh_plugin_migrations(workspace, pending)) is not None:
-        return previous
     raise ValueError(
         f"{plugin_name}@{marketplace} 的目标版本带有待执行迁移 {', '.join(pending)}；"
         "在线安装不执行迁移，请停机后离线安装或走停机部署"
@@ -297,13 +286,15 @@ def _reject_takeover(
     reserved_ids: frozenset[str],
     takeover: frozenset[str],
     source: str,
+    plugins_home: Path,
 ) -> None:
-    # 1. 汇总调用方保留的身份、历史归属凭证里的身份和发行版当前自带的身份。
+    # 1. 汇总调用方保留的身份、历史归属凭证里的身份和发行版当前自带的身份；孤立历史条目不再保留身份。
     reserved = set(reserved_ids)
     adoption = read_distribution_adoption(workspace)
     adopted: set[str] = set()
     if adoption is not None:
         adopted.update(row["plugin_id"] for row in cast(tuple[Mapping[str, str], ...], adoption["entries"]))
+        adopted -= orphaned_adoption_ids(workspace, plugins_home, adoption)
     reserved.update(adopted)
     receipt_path = workspace / "runtime/distribution-install.json"
     receipt = json.loads(receipt_path.read_text()) if receipt_path.exists() else None
@@ -370,6 +361,7 @@ def _clone_git_source(
     destination: Path,
     ref_name: str,
     sparse_paths: list[str],
+    plugins_home: Path | None = None,
 ) -> None:
     if sparse_paths:
         _ = _run_git(
@@ -392,7 +384,9 @@ def _clone_git_source(
             cwd=destination,
         )
         return
-    if re.fullmatch(r"[0-9a-f]{40}", ref_name) and fetch_sha_shallow(source, destination, ref_name):
+    if re.fullmatch(r"[0-9a-f]{40}", ref_name) and fetch_sha_shallow(
+        source, destination, ref_name, plugins_home=plugins_home
+    ):
         return
     _ = _run_git(["clone", "--", source, str(destination)])
     if ref_name:
@@ -400,19 +394,127 @@ def _clone_git_source(
         _ = _run_git(["checkout", "--detach", checkout_ref], cwd=destination)
 
 
-# 按 40 位 SHA 浅取单个提交；服务器不允许按 SHA 取时返回 False，由调用方回退到完整克隆。
-def fetch_sha_shallow(source: str, destination: Path, sha: str) -> bool:
+# 共享裸仓库只按 origin 与 40 位 SHA 缓存对象，不替代 origin 地址；读写经同目录锁协调。
+def _git_prefetch_paths(source: str, plugins_home: Path) -> tuple[Path, Path]:
+    key = hashlib.sha256(source.strip().rstrip("/").encode("utf-8")).hexdigest()[:16]
+    root = plugins_home.resolve(strict=False) / ".git-prefetch"
+    return root / f"{key}.git", root / f"{key}.lock"
+
+
+def _missing_commits(repo_dir: Path, shas: list[str]) -> list[str]:
+    if not shas or not (repo_dir / "HEAD").is_file():
+        return list(shas)
+    result = subprocess.run(
+        ["git", "-C", str(repo_dir), "cat-file", "--batch-check=%(objecttype)"],
+        input="".join(f"{sha}^{{commit}}\n" for sha in shas),
+        capture_output=True, text=True, check=False,
+        env=git_env(),
+    )
+    if result.returncode != 0:
+        return list(shas)
+    lines = result.stdout.splitlines()
+    if len(lines) != len(shas):
+        return list(shas)
+    return [sha for sha, kind in zip(shas, lines, strict=False) if kind.strip() != "commit"]
+
+
+# 批量安装前一次性预取全部 40 位 SHA 到共享裸仓库：把 N×2 次远程 fetch 压成 1 次；失败不阻断后续单包回退。
+def prefetch_git_commits(
+    source: str,
+    shas: Iterable[str],
+    *,
+    plugins_home: Path | None = None,
+) -> int:
+    unique = list(dict.fromkeys(sha for sha in shas if re.fullmatch(r"[0-9a-f]{40}", sha)))
+    if not unique:
+        return 0
+    home = (plugins_home or plugins_root()).resolve(strict=False)
+    repo_dir, lock_path = _git_prefetch_paths(source, home)
+    try:
+        repo_dir.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return 0
+    with lock_path.open("a+", encoding="utf-8") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            if not (repo_dir / "HEAD").is_file():
+                repo_dir.mkdir(parents=True, exist_ok=True)
+                _ = _run_git(["init", "--bare", "--quiet"], cwd=repo_dir)
+                _ = _run_git(["config", "gc.auto", "0"], cwd=repo_dir)
+            missing = _missing_commits(repo_dir, unique)
+            if not missing:
+                return 0
+            try:
+                # 1. 首选单次连接把全部目标提交一次拉齐（共享 packfile 与 delta 压缩）。
+                _ = _run_git(
+                    ["fetch", "--quiet", "--no-tags", "--depth", "1", "--", source, *missing],
+                    cwd=repo_dir,
+                )
+                return len(missing) - len(_missing_commits(repo_dir, missing))
+            except RuntimeError:
+                pass
+            # 2. 服务端拒绝单次多 SHA fetch 时，并发逐个拉取到独立临时仓再并入，失败的留给单包路径回退。
+            def _fetch_one(sha: str) -> None:
+                try:
+                    _ = _run_git(
+                        ["fetch", "--quiet", "--no-tags", "--depth", "1", "--", source, sha],
+                        cwd=repo_dir,
+                    )
+                except RuntimeError:
+                    return
+
+            with ThreadPoolExecutor(max_workers=min(6, len(missing))) as pool:
+                _ = list(pool.map(_fetch_one, missing))
+            return len(missing) - len(_missing_commits(repo_dir, missing))
+        except (OSError, RuntimeError):
+            return 0
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+def _fetch_from_prefetch_cache(source: str, destination: Path, sha: str, plugins_home: Path | None) -> bool:
+    home = (plugins_home or plugins_root()).resolve(strict=False)
+    repo_dir, lock_path = _git_prefetch_paths(source, home)
+    if not (repo_dir / "HEAD").is_file():
+        return False
+    try:
+        with lock_path.open("a+", encoding="utf-8") as lock_file:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_SH)
+            try:
+                if _missing_commits(repo_dir, [sha]):
+                    return False
+                _ = _run_git(
+                    ["fetch", "--quiet", "--no-tags", "--depth", "1", "--", str(repo_dir), sha],
+                    cwd=destination,
+                )
+                return True
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+    except (OSError, RuntimeError):
+        return False
+
+
+# 按 40 位 SHA 浅取单个提交；优先命中本地预取缓存，未命中再向远端浅取；服务器不允许按 SHA 取时返回 False。
+def fetch_sha_shallow(
+    source: str,
+    destination: Path,
+    sha: str,
+    *,
+    plugins_home: Path | None = None,
+) -> bool:
     # 1. 空仓库加 origin，让 origin.url 与完整克隆一致。
     _ = _run_git(["init", "--quiet"], cwd=destination)
     _ = _run_git(["remote", "add", "origin", "--", source], cwd=destination)
-    try:
-        # 2. 只取这一个提交，深度 1。
-        _ = _run_git(["fetch", "--quiet", "--depth", "1", "origin", sha], cwd=destination)
-    except RuntimeError:
-        # 3. 服务器拒绝按 SHA 取：清空目录交给完整克隆路径。
-        for child in destination.iterdir():
-            _remove_path(child)
-        return False
+    fetched = _fetch_from_prefetch_cache(source, destination, sha, plugins_home)
+    if not fetched:
+        try:
+            # 2. 只取这一个提交，深度 1。
+            _ = _run_git(["fetch", "--quiet", "--no-tags", "--depth", "1", "origin", sha], cwd=destination)
+        except RuntimeError:
+            # 3. 服务器拒绝按 SHA 取：清空目录交给完整克隆路径。
+            for child in destination.iterdir():
+                _remove_path(child)
+            return False
     _ = _run_git(["checkout", "--quiet", "--detach", sha], cwd=destination)
     return True
 
@@ -746,7 +848,7 @@ def _run_git(args: list[str], cwd: Path | None = None) -> str:
         capture_output=True,
         text=True,
         check=False,
-        env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+        env=git_env(),
     )
     if result.returncode == 0:
         return result.stdout.strip()

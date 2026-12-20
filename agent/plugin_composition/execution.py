@@ -155,39 +155,21 @@ def _darwin_group_has_live_members(group_id: int) -> bool:
     return False
 
 
-def _proc_stat_live_in_group(pid: str, group_bytes: bytes) -> bool:
-    try:
-        with open(f"/proc/{pid}/stat", "rb") as fh:
-            stat = fh.read()
-    except OSError:
-        return False
-    command_end = stat.rfind(b")")
-    if command_end < 0:
-        return False
-    fields = stat[command_end + 2 :].split(None, 3)
-    return len(fields) >= 3 and fields[2] == group_bytes and fields[0] != b"Z"
-
-
 def _linux_group_has_live_members(group_id: int) -> bool:
     """将只剩 zombie 的组视为已释放，避免容器 PID 1 延迟回收误报。"""
-    if group_id <= 0:
-        return False
-    try:
-        os.killpg(group_id, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        pass
-    group_bytes = str(group_id).encode()
-    if _proc_stat_live_in_group(str(group_id), group_bytes):
-        return True
-    try:
-        entries = os.scandir("/proc")
-    except OSError:
-        return False
-    with entries:
-        for entry in entries:
-            name = entry.name
-            if name.isdigit() and _proc_stat_live_in_group(name, group_bytes):
-                return True
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            stat = (entry / "stat").read_text()
+        except OSError:
+            continue
+        command_end = stat.rfind(")")
+        if command_end < 0:
+            continue
+        fields = stat[command_end + 2 :].split()
+        if len(fields) < 3 or int(fields[2]) != group_id:
+            continue
+        if fields[0] != "Z":
+            return True
     return False

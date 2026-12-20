@@ -4,7 +4,7 @@
 # 由 `python scripts/plugin_boundary.py check` 强制（R4）。
 # 新增声明必须登记 role，否则静态门失败；登记不授予运行时权限。
 #
-# 八个中立 key 由 Core 独占（0155 删除 executor 后）；R7、R10 同时核对声明和 provider。
+# 九个中立 key 由 Core 独占；R7、R10 同时核对声明和 provider。
 # Runtime 不读取本表。表不证明原子性、消费者权限或独立替换成功。
 # 业务合同由提供方插件公开，不在 Core 中登记第二份归属。
 
@@ -46,7 +46,7 @@ note = "多份设计文档称其为已具备的 Turn 原子；实际由 plugins/
 note = "content-wake 设计列为现有原子；代码中无此 ServiceKey"
 
 [phantom.BACKGROUND_JOBS]
-note = "历史设计文档仍将其列为现有原子；代码中无此 ServiceKey"
+note = "插件手册与 skill 文档仍在教学使用；代码中无此 ServiceKey"
 
 [capabilities."core.plugin_config.v1"]
 role = "core"
@@ -69,18 +69,19 @@ core = [
     "sources", "conversation", "reply", "reply_program", "react", "prompt", "compaction",
     "programmatic", "tools", "tool_search", "host_execution", "workloads", "managed_processes",
     "working_directory", "shell", "files", "jobs", "models", "openai_compatible", "ui",
+    "assistant_identity",
     "akashic_clients", "shell_ui", "conversation_ui", "web_auth", "onboarding", "plugin_settings",
     "assets", "gateway", "channels", "delivery", "delivery_policy", "akashic_sender",
-    "plugin_update", "skills", "commands", "mcp", "codemode", "runtime_inspection",
+    "plugin_update", "skills", "commands", "operations", "self_cli", "chat_ops", "mcp", "codemode", "runtime_inspection",
     "runtime_diagnostics",
 ]
-extra = ["default_memory"]
+extra = []
 
 # 已迁出 Core 的插件：目录不再存在，但仍按 extra 层约束（core 层不得 import 它们）。
 # 迁出一个插件时，把名字从上面的 extra 移到这里；extra 仓库自己的新插件由它的 extra_tiers.toml 声明，不进本表。
 external = [
     "akasha", "codex", "computer", "design", "gemini", "goal", "main_session", "markdown_memory",
-    "markdown_reader", "message_push", "opencode_go", "privacy_mask", "projects", "scheduler",
+    "file_viewer", "message_push", "opencode_go", "privacy_mask", "projects", "scheduler",
     "session_title", "stable_view", "standard_web", "subagent",
     "subagent_claude_code", "subagent_codex", "telegram_channel", "telegram_sender", "terminal",
     "timer", "userinformation", "vision", "visuals", "watch", "web_fetch_http",

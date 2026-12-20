@@ -5,6 +5,8 @@ from dataclasses import replace
 import json
 import os
 import secrets
+import shutil
+import socket
 import subprocess
 import time
 import sys
@@ -12,7 +14,7 @@ from pathlib import Path
 from typing import Callable, Iterable, Mapping, cast
 
 from agent.plugins.extra_repo import resolve_repo
-from scripts.akashic_release.extra import ExtraOptions, ExtraResult, merge_inputs, prepare_extra_inputs
+from scripts.akashic_release.extra import ExtraOptions, ExtraResult, merge_inputs, prepare_extra_inputs, preset_rows
 from scripts.akashic_release.doctor import read_environment, release_health_timeout, verify_release
 from scripts.akashic_release.manifest import activation_receipt, atomic_write, read_json, write_json
 from scripts.akashic_release.model import ReleasePaths
@@ -21,7 +23,6 @@ from scripts.akashic_release.systemd import install_units, install_operator_entr
 from scripts.akashic_release.systemd import start_bridge, start_core, stop_runtime
 from scripts.akashic_release.warm import StateCacheWarmer
 from utils.timing import measure
-from scripts.akashic_release.publisher_mode import policy as publisher_policy, state_action
 
 Run = Callable[..., subprocess.CompletedProcess[str]]
 
@@ -42,7 +43,7 @@ def _verify_selected_runtime(
         ], check=False, capture_output=True, text=True, timeout=30)
         if result.returncode == 0:
             break
-        if (time.monotonic() >= deadline or not any(message in result.stderr for message in (
+        if time.monotonic() >= deadline or (result.returncode != 3 and not any(message in result.stderr for message in (
             "[Errno 111] Connection refused", "[Errno 2] No such file or directory",
         ))):
             raise RuntimeError(f"runtime control 未就绪: {result.stderr.strip()}")
@@ -63,6 +64,10 @@ def _verify_selected_runtime(
         raise RuntimeError("live runtime 未报告 plugin owner 状态")
     source_errors = {row["plugin_id"]: row["error_text"] for row in status.get("source_failures", [])
                      if row["source_type"] == "installed" and row["plugin_id"] is not None}
+    # 预设随目标 checkout 发布。业务包外置后不再有 distribution_source，
+    # 不能仅凭来源字段就允许已选的预设插件启动失败。按名称兼容显式换源。
+    rows = preset_rows(Path(candidate["AKASHIC_RUNTIME_CHECKOUT"]), str(preset["bundle"]))
+    required = {str(row["plugin"]).partition("@")[0] for row in rows.values()}
     active_refs: list[str] = []
     degraded: dict[str, str] = {}
     ready = 0
@@ -79,8 +84,7 @@ def _verify_selected_runtime(
             item.get("input_ref") != selected or item.get("state") != "active"
             or item.get("fiber_state") != "active"
         ):
-            # 外置插件坏掉只降级它自己；Core 与内置插件仍须全部就绪，否则 Agent 无法自救。
-            if item.get("selected_distribution_source") is not None:
+            if item.get("selected_distribution_source") is not None or str(plugin_id).partition("@")[0] in required:
                 raise RuntimeError(f"selected plugin 尚未 ACTIVE: {item.get('plugin_id')}")
             degraded[str(item.get("plugin_id"))] = str(item.get("load_error") or item.get("fiber_state") or item.get("state"))
             print(f"外置插件未就绪，Core 照常启动: {item.get('plugin_id')}", file=sys.stderr, flush=True)
@@ -165,17 +169,10 @@ def release_environment(
     # 拆仓期间（ADR 0148 撤回）写入的制品库路径：宿主桥接会按它加载旧发行版里的插件，发行版只认镜像内的。
     for key in ("AKASHIC_PLUGIN_DISTRIBUTION", "AKASHIC_PLUGIN_STORE"):
         values.pop(key, None)
-    if values.get("MISE_TRUSTED_CONFIG_PATHS") and current.get("AKASHIC_RUNTIME_CHECKOUT"):
-        # 只替换跟随旧发行版的信任路径；操作者额外声明的路径保持原样。
-        values["MISE_TRUSTED_CONFIG_PATHS"] = os.pathsep.join(
-            str(paths.source(commit)) if item == current["AKASHIC_RUNTIME_CHECKOUT"] else item
-            for item in values["MISE_TRUSTED_CONFIG_PATHS"].split(os.pathsep)
-        )
     values.update(
         {
             "AKASHIC_BRIDGE_PYTHON": str(bridge_python),
-            "AKASHIC_HOST_PYTHON_PREFIX": (current["AKASHIC_HOST_PYTHON_PREFIX"] if publisher_policy()
-                                            else str(_base_python_prefix(bridge_python))),
+            "AKASHIC_HOST_PYTHON_PREFIX": str(_base_python_prefix(bridge_python)),
             "AKASHIC_MISE": str(mise),
             "AKASHIC_RUNTIME_CHECKOUT": str(paths.source(commit)),
             "AKASHIC_RUNTIME_COMMIT": commit,
@@ -183,7 +180,7 @@ def release_environment(
             "AKASHIC_HOST_TOOLCHAIN_DIGEST": str(host_identity["toolchainDigest"]),
             "AKASHIC_RELEASE_MANIFEST": str(paths.release(commit)),
             "AKASHIC_IMAGE": str(manifest["imageId"]),
-            "AKASHIC_HOST_BRIDGE_SOCKET": str(paths.run / ("bridge/host-bridge.sock" if publisher_policy() else "host-bridge.sock")),
+            "AKASHIC_HOST_BRIDGE_SOCKET": str(paths.run / "host-bridge.sock"),
             "AKASHIC_HOST_BRIDGE_TOKEN_FILE": str(paths.secrets / "host-bridge.token"),
             "AKASHIC_HOST_BRIDGE_TOKEN": token,
             "AKASHIC_HOST_BRIDGE_DIR": str(paths.run),
@@ -199,9 +196,8 @@ def release_environment(
             "AKASHIC_WEB_BIND_ADDRESS": values.get(
                 "AKASHIC_WEB_BIND_ADDRESS", "127.0.0.1"
             ),
-            "AKASHIC_PUBLISHED_WEB_PORT": values.get(
-                "AKASHIC_PUBLISHED_WEB_PORT", "2236"
-            ),
+            # AKASHIC_PORT 由安装命令显式给出时优先，用来首装避开占用或之后换端口。
+            "AKASHIC_PUBLISHED_WEB_PORT": os.environ.get("AKASHIC_PORT") or values.get("AKASHIC_PUBLISHED_WEB_PORT", "2236"),
             "AKASHIC_SERVICES_NETWORK": values.get(
                 "AKASHIC_SERVICES_NETWORK", "akashic-services"
             ),
@@ -211,23 +207,27 @@ def release_environment(
             "AKASHIC_UID": values.get("AKASHIC_UID", str(os.getuid())),
             "AKASHIC_GID": values.get("AKASHIC_GID", str(os.getgid())),
             "AKASHIC_DOCKER_GID": str(docker_socket_gid()),
-            "AKASHIC_ENVIRONMENT": values.get("AKASHIC_ENVIRONMENT", "hua-home"),
+            "AKASHIC_ENVIRONMENT": values.get("AKASHIC_ENVIRONMENT", "default"),
             "AKASHIC_LOG_LEVEL": values.get("AKASHIC_LOG_LEVEL", "INFO"),
+            "TZ": values.get("TZ") or host_timezone(),
+            # 自部署从安装时的同一个源码仓库取目标提交（fork、镜像仓库也能自部署）。
+            "AKASHIC_RELEASE_ORIGIN": str(manifest.get("origin") or values.get("AKASHIC_RELEASE_ORIGIN") or DEFAULT_ORIGIN),
         }
     )
-    if not values.get("OPENCODE_GO_API_KEY"):
-        inherited = os.environ.get("OPENCODE_GO_API_KEY")
-        if not inherited:
-            raise RuntimeError("首次安装必须通过环境提供 OPENCODE_GO_API_KEY")
-        values["OPENCODE_GO_API_KEY"] = inherited
-    if configured := publisher_policy():
-        values.update(AKASHIC_PUBLISHER_SOCKET="/run/akashic-publisher/control.sock",
-                      AKASHIC_DEPLOY_STATUS_DIR=str(paths.run / "self-deploy"),
-                      AKASHIC_CONTROLLER_STATE_ROOT=configured["controller_state"],
-                      GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="safe.directory",
-                      GIT_CONFIG_VALUE_0=str(paths.source(commit)))
-        values.pop("AKASHIC_DEPLOY_WORKER_HELPER", None)
+    # 可选的预置模型密钥：环境里有才写，没有就留给网页引导连接模型。
+    if not values.get("OPENCODE_GO_API_KEY") and os.environ.get("OPENCODE_GO_API_KEY"):
+        values["OPENCODE_GO_API_KEY"] = os.environ["OPENCODE_GO_API_KEY"]
     return values
+
+
+DEFAULT_ORIGIN = "https://github.com/namei32/akashic.git"
+
+
+# 宿主 /etc/localtime 通常链接到 zoneinfo 下的 IANA 名；取不到时用 UTC。
+def host_timezone() -> str:
+    target = os.path.realpath("/etc/localtime")
+    marker = "/zoneinfo/"
+    return target.split(marker, 1)[1] if marker in target else "UTC"
 
 
 def render_environment(values: Mapping[str, str]) -> str:
@@ -253,15 +253,21 @@ def _run_streaming(command: list[str], run: Run, progress: Callable[[dict[str, o
     return subprocess.CompletedProcess(command, returncode, "".join(lines), "".join(lines))
 
 
+# 一次性容器与服务容器同一身份运行：state 归运行用户所有且多为 0600，镜像内置的默认用户不一定是它。
+def _runtime_user(candidate: Mapping[str, str]) -> tuple[str, str]:
+    return ("--user", f"{candidate['AKASHIC_UID']}:{candidate['AKASHIC_GID']}")
+
+
 # 首次激活：用目标镜像的 ensure 入口，把已取好的输入离线装进 state（无网络），提交选择；服务随后启动不再联网。
 def _ensure_first_install(*, paths: ReleasePaths, candidate: Mapping[str, str], inputs: Path, run: Run, install_extra: tuple[str, ...],
                           bundle: str = "base", progress: Callable[[dict[str, object]], None] | None = None) -> None:
-    command = ["docker", "run", "--rm", "--network", "none", "--read-only", "--tmpfs", "/tmp:rw,mode=1777,size=4g",
+    command = ["docker", "run", "--rm", "--network", "none", "--read-only", *_runtime_user(candidate),
+               "--tmpfs", "/tmp:rw,mode=1777,size=4g",
                "--mount", f"type=bind,src={paths.state},dst={paths.state}",
                "--mount", f"type=bind,src={inputs},dst=/opt/akashic/deploy-inputs,readonly"]
     for key in ("AKASHIC_CONFIG", "AKASHIC_WORKSPACE", "AKASHIC_PLUGIN_HOME", "AKASHIC_RUNTIME_COMMIT", "AKASHIC_RUNTIME_TREE"):
         command += ["--env", f"{key}={candidate[key]}"]
-    # 预取按哪个 profile 产出 targets，离线 ensure 就按同一个补装（否则两阶段组合不一致）。
+    # 预取与离线 ensure 使用相同的 bundle 和首装集合。
     command += ["--env", f"AKASHIC_PLUGIN_BUNDLE={bundle}"]
     command += [candidate["AKASHIC_IMAGE"], "ensure", "--extra-inputs", "/opt/akashic/deploy-inputs", "--install-extra", ",".join(install_extra)]
     if (inputs / "profile.patch.toml").exists():
@@ -282,7 +288,7 @@ def _publish(
     # 1. 在线准备只写可重建的依赖环境，不创建代码或配置归档。
     if hashlib.sha256(plan.read_bytes()).hexdigest() != digest:
         raise RuntimeError("部署清单在预检后改变")
-    command = ["docker", "run", "--rm", "--network", "none", "--read-only",
+    command = ["docker", "run", "--rm", "--network", "none", "--read-only", *_runtime_user(candidate),
                "--tmpfs", "/tmp:rw,mode=1777,size=4g",
                "--mount", f"type=bind,src={paths.state},dst={paths.state}" + (",readonly" if preflight else ""),
                "--mount", f"type=bind,src={plan},dst=/opt/akashic/deploy-plan.json,readonly",
@@ -292,9 +298,6 @@ def _publish(
         owner = workspace.stat()
         for name in ("plugin-python-environments", "plugin-resources"):
             cache = workspace / "runtime" / name
-            if publisher_policy():
-                command += ["--mount", f"type=bind,src={cache},dst={cache}"]
-                continue
             current = paths.state
             for part in cache.relative_to(paths.state).parts:
                 current /= part
@@ -347,7 +350,7 @@ def _read_selection(*, paths: ReleasePaths, candidate: Mapping[str, str], run: R
         "print(json.dumps({'root_ref':r,'components':list(s.components(r)) if r else []}))"
     )
     result = run([
-        "docker", "run", "--rm", "--network", "none", "--read-only",
+        "docker", "run", "--rm", "--network", "none", "--read-only", *_runtime_user(candidate),
         "--mount", f"type=bind,src={paths.state},dst={paths.state},readonly",
         "--workdir", "/opt/akashic/source",
         "--entrypoint", "/opt/venv/bin/python", candidate["AKASHIC_IMAGE"],
@@ -390,21 +393,21 @@ def _start_and_record(
     write_json(attempt_path, attempt)
     checkout = paths.source(str(attempt["targetCommit"]))
     backup_root = paths.backups if attempt["backupDir"] is not None else None
+    # 首次安装还没有环境文件，先写出来单元预检才能通过；升级仍在单元装好后才切换环境文件。
+    if not environment_file.exists():
+        atomic_write(environment_file, render_environment(candidate))
     install_units(checkout=checkout, backup_root=backup_root, run=run,
                   unit_root=unit_root, runtime_env=environment_file)
-    if publisher_policy():
-        state_action("directories", {"state": str(paths.state)})
-    else:
-        install_operator_entrypoint(checkout=checkout, backup_root=backup_root, target=cli_path)
-        _prepare_workload_dirs(paths)
-    atomic_write(environment_file, render_environment(candidate), mode=0o640 if publisher_policy() else 0o600)
+    install_operator_entrypoint(checkout=checkout, backup_root=backup_root, target=cli_path)
+    _prepare_workload_dirs(paths)
+    atomic_write(environment_file, render_environment(candidate))
     with measure("release.start"):
         start_bridge(run=run)
         start_core(run=run)
     with measure("release.health"):
         verify_release(environment_file)
     if root_ref is None:
-        # 首次安装 profile 只在首次启动建立选择；升级不会再次应用它。
+        # 首次激活建立选择；升级不会再次应用首装集合。
         root_ref = _read_selection(paths=paths, candidate=candidate, run=run)["root_ref"]
         if not isinstance(root_ref, str):
             raise RuntimeError("首次启动尚未发布 Root")
@@ -435,33 +438,29 @@ def _record_failure(
     write_json(attempt_path, attempt)
 
 
-# 首次激活的扩展包安装。给了离线输入（--extra-inputs）就按它装，不选择、不联网读 index；否则按意图选择、预取、离线安装。
-# patch 与 start 共用同一个"按意图写 patch"：workspace 已初始化（上次失败留下 patch）时直接合并写 workspace 的 patch，
-# 否则写进输入目录，由 ensure 初始化 workspace 后放进去。
+# 宿主预取后再启动无网络的 ensure。显式离线输入从旁注恢复完整包集合，不读取远端。
 def _first_install_extra(*, paths: ReleasePaths, target: str, current: Mapping[str, str], candidate: Mapping[str, str],
                          extra: ExtraOptions, inputs_dir: Path, run: Run) -> None:
-    from agent.plugins.absorbed import read_absorbed
-    from scripts.first_install import Progress, choose, finish_first_install, preset_extra_rows, write_patch
+    from scripts.first_install import Progress, finish_first_install, first_install_packages
 
     mode = current.get("AKASHIC_PLUGIN_BUNDLE", "base")
-    if extra.inputs is not None:
-        _ensure_first_install(paths=paths, candidate=candidate, inputs=extra.inputs.resolve(strict=True), run=run, install_extra=(), bundle=mode,
-                              progress=Progress())
-        return
-    inputs_dir.mkdir(parents=True, exist_ok=True)
-    rows = preset_extra_rows(paths.source(target), mode)
-    choice = choose(repo=resolve_repo(extra.repo), home=paths.state / "plugin-home", preset_rows=rows, profile=extra.profile,
-                    groups=list(extra.groups), assume_yes=extra.assume_yes, state=paths.state, reselect=extra.reselect,
-                    absorbed=frozenset(item.partition("@")[0] for item in read_absorbed(paths.source(target))))
     workspace_patch = paths.state / "workspace/bundle.patch.toml"
-    patch = workspace_patch if workspace_patch.exists() else inputs_dir / "profile.patch.toml"
-    write_patch(choice, rows, patch)
+    if extra.inputs is None:
+        inputs_dir.mkdir(parents=True, exist_ok=True)
+    patch = workspace_patch if workspace_patch.exists() or extra.inputs is not None else inputs_dir / "profile.patch.toml"
+    install = first_install_packages(source=paths.source(target), mode=mode, repo=resolve_repo(extra.repo),
+                                     home=paths.state / "plugin-home", patch=patch, inputs=extra.inputs)
+    if extra.inputs is not None:
+        _ensure_first_install(paths=paths, candidate=candidate, inputs=extra.inputs.resolve(strict=True), run=run,
+                              install_extra=install, bundle=mode, progress=Progress(len(install)))
+        finish_first_install(paths.state, paths.state / "workspace")
+        return
     found = prepare_extra_inputs(workspace=paths.state / "workspace", plugins_home=paths.state / "plugin-home",
                              source=paths.source(target), mode=mode, root_ref=None,
                              options=replace(extra, image=candidate["AKASHIC_IMAGE"], gaps_only=True, record_needs=True,
-                                             install_extra=choice.install, patch_file=patch),
+                                             install_extra=install, patch_file=patch),
                              out=inputs_dir, run=run)
-    _ensure_first_install(paths=paths, candidate=candidate, inputs=inputs_dir, run=run, install_extra=choice.install, bundle=mode,
+    _ensure_first_install(paths=paths, candidate=candidate, inputs=inputs_dir, run=run, install_extra=install, bundle=mode,
                           progress=Progress(len(found.targets)))  # N 取预取实际产出的目标数
     finish_first_install(paths.state, paths.state / "workspace")
 
@@ -482,8 +481,11 @@ def activate_release(
     target = str(manifest["sourceCommit"])
     current = read_environment(environment_file) if environment_file.exists() else {}
     previous = current.get("AKASHIC_RUNTIME_COMMIT")
-    _verify_state_ready(paths)
     candidate = release_environment(paths=paths, manifest=manifest, current=current, mise=mise)
+    if previous is None:
+        _require_free_port(candidate)
+        _initialize_state(paths=paths, candidate=candidate, run=run)
+    _verify_state_ready(paths)
     selection_path = paths.state / "workspace/runtime/plugin-stable.json"
     selected = (_read_selection(paths=paths, candidate=candidate, run=run)
                 if selection_path.exists() or previous is not None else None)
@@ -499,16 +501,14 @@ def activate_release(
             raise ValueError("首次初始化的 state 备份请由部署者在安装前完成")
         # 首次激活也在服务启动之前联网取好 extra 包与 wheel，并在 --network none 的容器里离线装好：
         # 下载耗时不再落在启动后的健康检查期限内；任何一步失败都在启动前抛错，状态不变、可重跑。
-        if extra is not None and extra.enabled:
-            _first_install_extra(paths=paths, target=target, current=current, candidate=candidate, extra=extra,
-                                 inputs_dir=attempt_path.with_suffix(".inputs"), run=run)
+        if extra is not None and not extra.enabled:
+            raise ValueError("首次安装需要官方插件，不支持 --no-extra；离线安装请使用 --extra-inputs")
+        _first_install_extra(paths=paths, target=target, current=current, candidate=candidate, extra=extra or ExtraOptions(),
+                             inputs_dir=attempt_path.with_suffix(".inputs"), run=run)
     else:
-        # 首次激活已提交 Root 但上次没走到收尾：补写网页挑选标记并丢掉首装意图（没有意图时什么都不做）。
+        # 旧版安装可能遗留首装标记。
         from scripts.first_install import finish_first_install
-        if publisher_policy():
-            state_action("finish", {"state": str(paths.state)})
-        else:
-            finish_first_install(paths.state, paths.state / "workspace")
+        finish_first_install(paths.state, paths.state / "workspace")
         if plan is not None and (plan.is_symlink() or not plan.is_file()):
             raise ValueError("部署清单必须是普通文件")
         # 停机之前联网求 extra 包；任何一步失败都在这里抛错，旧服务不动。
@@ -551,7 +551,7 @@ def activate_release(
     if self_deploy is not None:
         self_deploy["activationAttempt"] = str(attempt_path)
         self_deploy["phase"] = "waiting_for_turn"
-        write_json(Path(str(self_deploy["recordPath"])), self_deploy, mode=0o640 if publisher_policy() else 0o600)
+        write_json(Path(str(self_deploy["recordPath"])), self_deploy)
     # 预热有界等待放在关闭准入之前：旧服务等它时仍照常接纳工作。
     if warmer is not None:
         warmer.wait()
@@ -570,7 +570,7 @@ def activate_release(
         write_json(attempt_path, attempt)
         if self_deploy is not None:
             self_deploy["phase"] = "restarting"
-            write_json(Path(str(self_deploy["recordPath"])), self_deploy, mode=0o640 if publisher_policy() else 0o600)
+            write_json(Path(str(self_deploy["recordPath"])), self_deploy)
     except BaseException:
         if self_deploy is not None and stop_ack is not None:
             from scripts.akashic_release.self_deploy import cancel_stop
@@ -589,17 +589,13 @@ def activate_release(
             closed_boot = verify_closed(stop_ack, current)
         # 旧 Core 排空后才固定恢复点；预检期间的插件换代仍属于旧版本。
         if root_ref is not None:
-            stopped_selection = (state_action("read-selection", {"state": str(paths.state)})
-                                 if publisher_policy() else selection_path.read_text(encoding="utf-8"))
+            stopped_selection = selection_path.read_text(encoding="utf-8")
             if json.loads(stopped_selection)["root_ref"] != root_ref:
                 raise RuntimeError("预检后插件选择已更新，请基于当前选择重新部署")
             selection_snapshot = stopped_selection
             # 恢复点落盘：选择、patch、清单涉及插件的 cache 指针；进程崩溃后可用 restore-state 还原。
             snapshot_path = attempt_path.with_suffix(".snapshot.json")
-            if publisher_policy():
-                write_json(snapshot_path, state_action("capture", {"state": str(paths.state)}))
-            else:
-                capture(paths, [str(item["plugin_id"]) for item in read_json(fixed_plan)["targets"]], snapshot_path)
+            capture(paths, [str(item["plugin_id"]) for item in read_json(fixed_plan)["targets"]], snapshot_path)
             attempt["snapshotPath"] = str(snapshot_path)
         attempt["phase"] = "publishing"
         write_json(attempt_path, attempt)
@@ -617,6 +613,12 @@ def activate_release(
                           attempt_path=attempt_path, attempt=attempt, run=run, unit_root=unit_root, cli_path=cli_path)
     except BaseException as error:
         _record_failure(paths=paths, attempt_path=attempt_path, attempt=attempt, error=error, run=run)
+        # 首次安装没成功过：停掉半启动的服务、撤掉刚写的环境文件，重跑仍按首次安装处理而不是回退。
+        if previous is None and environment_file.exists():
+            try:
+                stop_runtime(run=run)
+            finally:
+                environment_file.unlink()
         if not can_roll_back:
             raise RuntimeError(f"部署未完成，保留现场: {attempt_path}; 原因: {error}") from error
         _recover_previous(paths=paths, environment_file=environment_file, previous=current, snapshot=selection_snapshot,
@@ -691,23 +693,17 @@ def _roll_back(
 ) -> None:
     # 1. 候选可能已部分启动；先停下，再把选择文件改回停机前的原文。
     stop_runtime(run=run)
-    if configured := publisher_policy():
-        previous = {**previous, "AKASHIC_CONTROLLER_STATE_ROOT": configured["controller_state"]}
     published = publication.get("new_root_ref") if isinstance(publication, dict) else None
-    if publisher_policy():
-        state_action("restore", {"state": str(paths.state), "selection": snapshot, "published": published,
-                                 "publishing": publishing, "snapshot": read_json(snapshot_path) if snapshot_path else None})
-    else:
-        if snapshot is not None:
-            _restore_selection(paths.state / "workspace/runtime/plugin-stable.json", snapshot, published, publishing)
-        if snapshot_path is not None:
-            restore_plugin_state(snapshot_path)
+    if snapshot is not None:
+        _restore_selection(paths.state / "workspace/runtime/plugin-stable.json", snapshot, published, publishing)
+    # 选择先还原，再还原 patch 与 cache 指针，避免选择引用已被删除的 artifact。
+    if snapshot_path is not None:
+        restore_plugin_state(snapshot_path)
     # 2. 恢复原单元、CLI 与 runtime.env，再按原版本启动并核对健康。
     checkout = paths.source(previous["AKASHIC_RUNTIME_COMMIT"])
     install_units(checkout=checkout, backup_root=None, run=run, unit_root=unit_root, runtime_env=environment_file)
-    if not publisher_policy():
-        install_operator_entrypoint(checkout=checkout, backup_root=None, target=cli_path)
-    atomic_write(environment_file, render_environment(previous), mode=0o640 if publisher_policy() else 0o600)
+    install_operator_entrypoint(checkout=checkout, backup_root=None, target=cli_path)
+    atomic_write(environment_file, render_environment(previous))
     with measure("release.rollback"):
         start_bridge(run=run)
         _start_core_after_limit(run=run)
@@ -781,6 +777,36 @@ def resume_release(
         _record_failure(paths=paths, attempt_path=attempt_path, attempt=attempt, error=error, run=run)
         raise RuntimeError(f"恢复启动失败，保留现场: {attempt_path}; 原因: {error}") from error
     return "activated"
+
+
+# 首次安装在动任何东西之前确认网页端口空闲；被占时 compose 只会反复重启，报错也难懂。
+def _require_free_port(candidate: Mapping[str, str]) -> None:
+    address, port = candidate["AKASHIC_WEB_BIND_ADDRESS"], int(candidate["AKASHIC_PUBLISHED_WEB_PORT"])
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        try:
+            probe.bind((address, port))
+        except OSError:
+            raise RuntimeError(f"端口 {port} 已被占用；换一个端口重新运行安装命令，例如在命令前加 AKASHIC_PORT={port + 1}") from None
+
+
+# 全新机器首次安装：state 还不存在时用目标镜像离线建出配置与 workspace；已有任何运行数据都不碰，交给下面的检查。
+def _initialize_state(*, paths: ReleasePaths, candidate: Mapping[str, str], run: Run) -> None:
+    config = paths.state / "config.toml"
+    workspace = paths.state / "workspace"
+    (paths.state / "plugin-home").mkdir(parents=True, exist_ok=True)
+    if config.exists() or workspace.exists():
+        return
+    command = ["docker", "run", "--rm", "--network", "none", "--read-only",
+               *_runtime_user(candidate), "--tmpfs", "/tmp:rw,mode=1777", "--env", "HOME=/tmp",
+               "--mount", f"type=bind,src={paths.state},dst={paths.state}",
+               "--entrypoint", "/opt/venv/bin/python", candidate["AKASHIC_IMAGE"],
+               "/opt/akashic/source/main.py", "init", "--config", str(config), "--workspace", str(workspace)]
+    completed = run(command, check=False, capture_output=True, text=True)
+    if completed.returncode != 0:
+        # 进到这里时两者都不存在，失败留下的只可能是这次 init 的半成品；清掉后重跑仍会完整初始化。
+        config.unlink(missing_ok=True)
+        shutil.rmtree(workspace, ignore_errors=True)
+        raise RuntimeError(f"初始化 state 失败（exit={completed.returncode}）: {completed.stderr.strip()[-800:]}")
 
 
 def _verify_state_ready(paths: ReleasePaths) -> None:

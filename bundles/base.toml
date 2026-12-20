@@ -40,8 +40,20 @@ plugin = "goal@release"
 [rows."commands"]
 plugin = "commands@release"
 
+[rows."operations"]
+plugin = "operations@release"
+
+[rows."self_cli"]
+plugin = "self_cli@release"
+
+[rows."chat_ops"]
+plugin = "chat_ops@release"
+
 [rows."ui"]
 plugin = "ui@release"
+
+[rows."assistant_identity"]
+plugin = "assistant_identity@release"
 
 [rows."web-auth"]
 plugin = "web-auth@release"
@@ -73,7 +85,6 @@ plugin = "gemini@release"
 [rows."content"]
 plugin = "content@release"
 
-# 按原消息位置回读被截断工具结果的全文或指定范围（read_content）。
 [rows."content_view"]
 plugin = "content_view@release"
 
@@ -111,6 +122,9 @@ plugin = "working_directory@release"
 [rows."privacy_mask"]
 plugin = "privacy_mask@release"
 
+[rows."screenshot"]
+plugin = "screenshot@release"
+
 [rows."vision"]
 plugin = "vision@release"
 
@@ -136,8 +150,8 @@ plugin = "terminal@release"
 [rows."workspace_changes"]
 plugin = "workspace_changes@release"
 
-[rows."markdown_reader"]
-plugin = "markdown_reader@release"
+[rows."file_viewer"]
+plugin = "file_viewer@release"
 
 [rows."runtime_inspection"]
 plugin = "runtime_inspection@release"
@@ -193,6 +207,18 @@ plugin = "telegram_channel@release"
 
 [rows."telegram_sender"]
 plugin = "telegram_sender@release"
+
+[rows."weixin_channel"]
+plugin = "weixin_channel@release"
+
+[rows."weixin_sender"]
+plugin = "weixin_sender@release"
+
+[rows."qq_channel"]
+plugin = "qq_channel@release"
+
+[rows."qq_sender"]
+plugin = "qq_sender@release"
 
 [rows."akasha"]
 plugin = "akasha@release"

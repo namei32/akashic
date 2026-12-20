@@ -6,15 +6,11 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import os
 from pathlib import Path
 import platform
 import re
-import stat
 import subprocess
 import sys
-import tempfile
-import time
 from typing import cast
 
 _ROOT = Path(__file__).resolve().parents[1]
@@ -25,11 +21,13 @@ from utils.timing import measure
 
 
 def prepare_wheels(distribution: Path) -> None:
-    """Resolve dependency wheels with the target Python while building the image."""
+    """兼容旧版带内置源码的分发；纯 Core 的依赖由 extra 输入携带。"""
+    report = _report(distribution / "distribution.json")
+    if report["plugins"] == []:
+        return
     from agent.plugins.python_environment import wheel_tree_sha256
     from agent.plugins.static_manifest import load_static_plugin_manifest
 
-    report = _report(distribution / "distribution.json")
     for row in cast(list[dict[str, str]], report["plugins"]):
         source = distribution / "sources" / row["name"]
         manifest = load_static_plugin_manifest(source)
@@ -130,121 +128,11 @@ def check_runtime_info(path: Path, *, source_commit: str, source_tree: str) -> N
         raise ValueError("runtime source tree 与 AKASHIC_RUNTIME_TREE 不一致")
 
 
-def write_manifest_index(distribution: Path) -> dict[str, object]:
-    """为只读发行版 sources/ 生成与 distribution.json SHA-256 绑定的预计算索引。"""
-    from agent.plugins.static_manifest import write_distribution_manifest_index
-
-    return write_distribution_manifest_index(distribution)
-
-
-def _file_stat_stamp(path: Path) -> list[int] | None:
-    try:
-        info = os.lstat(path)
-        return [info.st_mtime_ns, info.st_size] if stat.S_ISREG(info.st_mode) else None
-    except OSError:
-        return None
-
-
-def _startup_migration_snapshot(
-    *, distribution: Path, workspace: Path, plugins_home: Path, config_path: Path,
-) -> dict[str, object] | None:
-    try:
-        dist_root, ws_root = distribution.expanduser().resolve(strict=True), workspace.expanduser().resolve(strict=True)
-        cfg_path = config_path.expanduser().resolve(strict=True)
-        report_path, selection_path = dist_root / "distribution.json", ws_root / "runtime" / "plugin-stable.json"
-        if not stat.S_ISREG(os.lstat(report_path).st_mode) or not stat.S_ISREG(os.lstat(selection_path).st_mode):
-            return None
-        report_bytes, selection_bytes = report_path.read_bytes(), selection_path.read_bytes()
-        report, selection_doc = json.loads(report_bytes), json.loads(selection_bytes)
-        selection_mtime_ns = os.lstat(selection_path).st_mtime_ns
-    except (OSError, ValueError):
-        return None
-    if not isinstance(report, dict) or not isinstance(selection_doc, dict) or not selection_doc.get("root_ref"):
-        return None
-    return {
-        "workspace": str(ws_root), "config_path": str(cfg_path),
-        "plugins_home": str(plugins_home.expanduser().resolve(strict=False)),
-        "distribution_root": str(dist_root), "distribution_commit": str(report.get("source_commit", "")),
-        "distribution_sha256": hashlib.sha256(report_bytes).hexdigest(),
-        "selection_sha256": hashlib.sha256(selection_bytes).hexdigest(),
-        "selection_mtime_ns": selection_mtime_ns,
-        "ledger_stat": _file_stat_stamp(ws_root / "migrations.sqlite3"),
-        "bundle_patch_stat": _file_stat_stamp(ws_root / "bundle.patch.toml"),
-    }
-
-
-def clear_startup_migration_receipt(path: Path) -> None:
-    target = path.expanduser()
-    if target.is_symlink() or (target.exists() and not target.is_file()):
-        raise ValueError(f"migration receipt 必须是普通文件: {target}")
-    target.unlink(missing_ok=True)
-
-
-def write_startup_migration_receipt(
-    path: Path, *, distribution: Path, workspace: Path, plugins_home: Path, config_path: Path, target_pid: int,
-) -> None:
-    clear_startup_migration_receipt(path)
-    snapshot = _startup_migration_snapshot(
-        distribution=distribution, workspace=workspace, plugins_home=plugins_home, config_path=config_path,
-    )
-    if snapshot is None:
-        return
-    target = path.expanduser()
-    target.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", dir=target.parent)
-    temporary = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            stream.write(json.dumps({"schema_version": 1, "target_pid": target_pid, "created_at": time.time(), "snapshot": snapshot}, ensure_ascii=False, sort_keys=True) + "\n")
-        os.replace(temporary, target)
-    finally:
-        temporary.unlink(missing_ok=True)
-
-
-def verify_startup_migration_receipt(path: Path, *, config_path: Path, workspace: Path) -> bool:
-    """核验并消费容器入口预检写出的一次性迁移凭据；任何不符都回退执行迁移。"""
-    from agent.plugins.manifest import plugins_root
-
-    target = path.expanduser()
-    try:
-        info = os.lstat(target)
-        if not stat.S_ISREG(info.st_mode) or (hasattr(os, "geteuid") and info.st_uid != os.geteuid()):
-            return False
-    except OSError:
-        return False
-    try:
-        raw = json.loads(target.read_bytes())
-    except (OSError, ValueError):
-        return False
-    finally:
-        try:
-            target.unlink(missing_ok=True)
-        except OSError:
-            pass
-    receipt = cast(dict[str, object], raw) if isinstance(raw, dict) else {}
-    created_at, expected, dist_env = receipt.get("created_at"), receipt.get("snapshot"), os.environ.get("AKASHIC_PLUGIN_DISTRIBUTION", "")
-    if (not dist_env or type(receipt.get("schema_version")) is not int or receipt["schema_version"] != 1
-            or type(receipt.get("target_pid")) is not int or receipt["target_pid"] != os.getpid()
-            or isinstance(created_at, bool) or not isinstance(created_at, (int, float))
-            or abs(time.time() - float(created_at)) > 120.0 or not isinstance(expected, dict)):
-        return False
-    try:
-        current = _startup_migration_snapshot(
-            distribution=Path(dist_env), workspace=workspace, plugins_home=plugins_root().resolve(), config_path=config_path,
-        )
-    except (OSError, ValueError):
-        return False
-    expected_commit = os.environ.get("AKASHIC_RUNTIME_COMMIT")
-    return current is not None and current == expected and (not expected_commit or current["distribution_commit"] == expected_commit)
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
     wheels = subparsers.add_parser("prepare-wheels")
     wheels.add_argument("--distribution", type=Path, required=True)
-    manifest_index = subparsers.add_parser("write-manifest-index")
-    manifest_index.add_argument("--distribution", type=Path, required=True)
     write = subparsers.add_parser("write")
     write.add_argument("--distribution", type=Path, required=True)
     write.add_argument("--output", type=Path, required=True)
@@ -261,8 +149,6 @@ def main() -> None:
     args = parser.parse_args()
     if args.command == "prepare-wheels":
         prepare_wheels(args.distribution.resolve())
-    elif args.command == "write-manifest-index":
-        write_manifest_index(args.distribution.resolve())
     elif args.command == "write":
         write_runtime_info(
             distribution=args.distribution,

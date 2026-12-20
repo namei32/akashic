@@ -133,6 +133,43 @@ def adoption_without(adoption: Mapping[str, object] | None, plugin_id: str) -> M
     return {**adoption, "entries": kept} if kept else None
 
 
+# 早期卸载已删掉整个 cache、且不在当前选择中的历史归属条目不再保护任何东西：
+# 启动核对与安装接管判断共用这一口径，避免一处放行、另一处仍按残留身份拒绝。
+def orphaned_adoption_ids(
+    workspace: Path, plugins_home: Path, record: Mapping[str, object],
+) -> frozenset[str]:
+    selection = PluginSelection(workspace)
+    current = selection.read()
+    selected = (set() if current is None else
+                {cast(str, selection.read_input(ref)["plugin_id"]) for ref in selection.components(current)})
+    orphans: set[str] = set()
+    for row in cast(tuple[Mapping[str, str], ...], record["entries"]):
+        plugin_id = row["plugin_id"]
+        name, marketplace = plugin_id.split("@")
+        if plugin_id not in selected and not (plugins_home / "cache" / marketplace / name).exists():
+            orphans.add(plugin_id)
+    return frozenset(orphans)
+
+
+# 重新安装孤立历史条目的身份时撤下该条目：新安装的 cache 会让它不再"孤立"，
+# 留着就会因指针与旧记录不符阻断下次启动。只动这一条，CAS 防并发改写。
+def release_orphaned_adoption(workspace: Path, plugins_home: Path, plugin_id: str) -> bool:
+    selection = PluginSelection(workspace)
+    if not selection.path.exists():
+        return False
+    current = selection.read()
+    adoption = selection.adoption()
+    if current is None or adoption is None:
+        return False
+    if plugin_id not in orphaned_adoption_ids(workspace, plugins_home, adoption):
+        return False
+    _ = selection.commit(
+        tuple(selection.components(current)), expected_ref=current,
+        distribution_adoption=adoption_without(adoption, plugin_id), replace_adoption=True,
+    )
+    return True
+
+
 def _adopted_distribution_roots(
     workspace: Path, plugins_home: Path, record: Mapping[str, object], *, preparing: bool,
     replacing_distribution: bool = False,
@@ -150,6 +187,7 @@ def _adopted_distribution_roots(
     base_data = [item["data_dir"] for item in inputs.values()]
     ignored: set[Path] = set()
     historical: set[str] = set()
+    orphans = frozenset() if preparing else orphaned_adoption_ids(workspace, plugins_home, record)
     # 1. 逐项绑定原选择与已核验 artifact；不按插件名或 provenance 单独推断归属。
     for row in cast(tuple[Mapping[str, str], ...], record["entries"]):
         plugin_id = row["plugin_id"]
@@ -169,6 +207,8 @@ def _adopted_distribution_roots(
         base = plugins_home / "cache" / marketplace / name
         if any(path.is_symlink() for path in (plugins_home / "cache", base.parent, base)):
             raise SelectionConflictError(f"历史归属 cache 路径包含链接: {plugin_id}")
+        if not preparing and plugin_id in orphans:
+            continue
         # stable 必须等于 latest，下面的 manifest 读取即是唯一目标的内容校验。
         pointers = read_pointers(base, validate_content=False)
         if (pointers is None or pointers.stable != pointers.latest

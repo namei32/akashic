@@ -53,8 +53,24 @@ disabled = true
 plugin = "commands@release"
 disabled = true
 
+[rows."operations"]
+plugin = "operations@release"
+disabled = true
+
+[rows."self_cli"]
+plugin = "self_cli@release"
+disabled = true
+
+[rows."chat_ops"]
+plugin = "chat_ops@release"
+disabled = true
+
 [rows."ui"]
 plugin = "ui@release"
+disabled = true
+
+[rows."assistant_identity"]
+plugin = "assistant_identity@release"
 disabled = true
 
 [rows."shell-ui"]
@@ -127,6 +143,10 @@ disabled = true
 
 [rows."privacy_mask"]
 plugin = "privacy_mask@release"
+disabled = true
+
+[rows."screenshot"]
+plugin = "screenshot@release"
 disabled = true
 
 [rows."vision"]
@@ -225,12 +245,24 @@ disabled = true
 plugin = "telegram_sender@release"
 disabled = true
 
-[rows."akasha"]
-plugin = "akasha@release"
+[rows."weixin_channel"]
+plugin = "weixin_channel@release"
 disabled = true
 
-[rows."default_memory"]
-plugin = "default_memory@release"
+[rows."weixin_sender"]
+plugin = "weixin_sender@release"
+disabled = true
+
+[rows."qq_channel"]
+plugin = "qq_channel@release"
+disabled = true
+
+[rows."qq_sender"]
+plugin = "qq_sender@release"
+disabled = true
+
+[rows."akasha"]
+plugin = "akasha@release"
 disabled = true
 
 [rows."watch"]
@@ -269,8 +301,8 @@ disabled = true
 plugin = "workspace_changes@release"
 disabled = true
 
-[rows."markdown_reader"]
-plugin = "markdown_reader@release"
+[rows."file_viewer"]
+plugin = "file_viewer@release"
 disabled = true
 
 [rows."codemode"]

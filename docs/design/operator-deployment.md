@@ -113,7 +113,7 @@ python scripts/upgrade_plugin_selection.py \
 bootstrap 会固定目标 main SHA，使用目标版本的发布器：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/namei32/akashic/main/scripts/install-akashic.sh \
+curl -fsSL https://raw.githubusercontent.com/kachofugetsu09/akashic-agent/main/scripts/install-akashic.sh \
   | sh -s -- --yes
 ```
 
@@ -233,7 +233,8 @@ Core 先升级自己拥有的账本结构；在内置业务 step 与组合发布
 
 预检失败：现有服务不停止。修正清单、缺失输入或兼容问题后重跑 `install`。
 
-停止期失败：按 [0139](../decisions/0139-deploy-falls-back-instead-of-staying-down.md) 在新版本启动或就绪检查失败时优先自动回退到原运行版本，并在 `activation/deploy-*.json` 记录 `phase`、`detail` 与回退结果；若原版本恢复也失败则保持停止等待人工处理。代码回退不代表已写入业务数据或外部效果回滚。
+停止期失败：服务保持停止，错误给出 `activation/deploy-*.json` 路径。先看其 `phase`、`detail` 和
+`publication`。工具不自动切回旧 image，也不声称业务数据或外部效果回滚。
 
 若有完整 `publication`，而错误发生在单元安装、启动或 readiness：修复环境后只重试启动验收：
 
@@ -278,63 +279,6 @@ cat /srv/data/services/akashic/activation/active.json
 Source body-kind reads also use `message_source_kind_seq` on Session, source, `json_extract(body, '$.kind')`, sequence, and finish. The next stopped Yoyo step builds this derived index once for existing stores; fresh stores create it through MessageLog. Latest Input/Control queries can seek the exact kind without reading unrelated bodies. Message format, rows, prefix order and previous reader compatibility stay unchanged. Both index migrations emit their own wall time.
 
 ## Shell 自部署
-
-本分支的当前入口以 [0170](../decisions/0170-restore-upstream-self-deploy.md) 为准。
-已有受保护实例可用原已安装宿主 CLI 和下面的记录核对旧部署；切换由管理员另行执行。
-
-### 旧受保护实例的 PR 准备入口
-
-`akashic-release prepare-pr --pr <编号> --head <完整SHA> --wait` 只接受同一仓库中指向
-`main` 的 PR。宿主核对完整文件清单和 CI，用固定 head 合并。控制面和工作流改动保留管理员流程。
-独立 GitHub Actions 构建合并提交，宿主确认合并后 CI、构建工作流内容、仓库、提交和制品摘要后，
-导入固定制品，写入批准记录。接着仍从正常对话回合调用 `submit`。
-
-管理员安装 `akashic-prepare@.service`，更新受保护发布器的代码，在
-`/etc/akashic-publisher/promotion.json` 固定 `app_id`、`installation_id`、`private_key`
-和 `workflow_sha256`。GitHub App 只装到本仓库，授予 Contents 写、Pull requests 和 Actions 读，
-由宿主生成短期安装令牌。私钥保存在管理员独占目录。设置 GitHub 规则时避免该 App 拥有绕过权限；
-保护工作流和正式分支的管理权。可选 `promotion-network.env` 只由管理员配置网络。
-
-准备回执与批准文件由宿主追加并推进状态，聊天进程只通过窄接口读取。普通应用发布的备份、
-数据迁移和宿主配置权限与 [独立发布权](../decisions/0169-publisher-authority-is-independent.md) 一致。
-
-采用 [独立发布权](../decisions/0169-publisher-authority-is-independent.md) 的实例保留
-`submit` 与 `status`。发布入口只接纳管理员批准的固定提交，默认保留外置插件版本。
-应用发布不更新宿主发布器、Compose、Controller 镜像、工作负载政策或系统单元。
-
-管理员在独立构建环境运行 `install --no-activate` 准备精确提交的镜像、清单及 Bridge venv，
-核验来源、提交和镜像摘要后，将制品交给宿主。宿主使用 `install_authority.py` 准备固定路径和
-系统单元，再用已安装的 `approve.py` 导入镜像所对应的制品。此步骤只导入已构建输入，
-Bridge venv 的基础解释器重新指向管理员维护的工具链。源目录、解释器以及受信任工具链必须位于
-运行用户不可写的目录，请一并核对父目录和软链接。
-
-切换前审查 `runtime.env`，确保挂载源、执行路径和代理配置来自管理员。按实际使用的工作负载
-批准镜像、命令、资源上限、固定挂载和出口。为 Bridge 隔离环境只映射原应用数据、所需的只读工具链、
-Bridge socket 目录和发布 socket。WSL 的 Windows 互操作入口、磁盘挂载及宿主管理 socket 不应进入隔离环境。
-如系统对用户命名空间有发行版级限制，先验证 Bubblewrap 可用，并使用发行版提供的配置。
-
-首次切换由管理员在维护窗口执行。保留原单元、入口和运行配置的恢复副本，先用当前版本验收新单元，
-再移除原免密发布规则。通过真实会话验证批准版本更新、拒绝未批准版本、日常 Shell、Controller
-和浏览器。验证回退须使用独立内核的虚拟机。确认启动健康、原数据及外置插件可回读后再交付。
-批准文件和发布回执保留在宿主目录，运行用户可查询任务结果，失败任务不会自动重放。
-
-宿主 CLI 从当前 `runtime.env` 解析发布根、mise 和既有状态目录；显式参数优先。
-`akashic-release paths` 只读列出这些路径。已有实例的 workspace、配置、plugin home 与
-workload runtime 必须保持同一状态目录；布局不匹配时明确拒绝，不创建另一套空状态。
-`AKASHIC_RUNTIME_ENV` 可选择环境文件。更新单元保留已安装的 EnvironmentFile 路径；
-部署者需要额外 Compose 文件时，在环境文件配置 `AKASHIC_COMPOSE_ARGS=--file /绝对路径/compose.local.yaml`。
-本地 systemd 定制放在 drop-in 中，避免被发行版单元替换。root 更新回执时保留既有属主，
-新回执沿用所在目录的属主；历史 root 独占回执需由部署者单独核对和修正。
-本次只发布 Core/内置时可用 `submit --no-extra`，保持已安装扩展的版本选择；不改变默认扩展更新策略。
-
-部署者可以安装 `scripts/akashic_release/worker_permissions.py` 为 root 所有的固定入口，
-并设置 `AKASHIC_DEPLOY_WORKER_HELPER`。其 root 所有、不可由普通用户改写的
-`/etc/akashic/deploy-worker.json` 只配置 `user`、`root`、`runtime_env`。
-sudoers 按安装文件摘要仅放行 `check`、`run <32 位请求 ID>` 和固定的 `control <请求 ID> <动作>`。入口核对实例和独立
-worker cgroup 后，以发布用户身份及 Docker 附加组执行原 worker；不把整个用户账户加入
-Docker 组，不以 root 执行候选发布代码。Docker 访问仍具有很高权限，限于受信任的发布任务。
-系统服务授权同样要求该 worker cgroup，只允许启停既有 Akashic Core/Bridge 单元及启用这两个单元；更新系统单元仍由
-部署者审阅安装，不授予通用文件安装、任意 systemctl 或免密 root Shell 权限。
 
 Docker 默认执行 `gateway`；AppRuntime 拥有 Web Shell、readiness 和关闭顺序，
 Docker init 负责回收子进程，systemd 负责服务生命周期。原生直接运行模式仍使用 Supervisor。

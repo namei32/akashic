@@ -233,6 +233,8 @@ _WEB_CONTENT_SECURITY_POLICY = "; ".join((
     "object-src 'none'",
     "base-uri 'none'",
     "form-action 'self'",
+    # 页面只给同源嵌入（设计、文件阅读器等插件页面是外壳里的同源 iframe），防点击劫持。
+    "frame-ancestors 'self'",
 ))
 
 
@@ -830,7 +832,7 @@ async def _relay_both_directions(websocket: WebSocket, upstream: ClientConnectio
         for task in tasks.values():
             _ = task.cancel()
         results = await asyncio.gather(*tasks.values(), return_exceptions=True)
-        for name, result in zip(tasks, results):
+        for name, result in zip(tasks, results, strict=False):
             if isinstance(result, Exception):
                 logger.warning("[web_shell.proxy] ws task failed ws_id=%s task=%s err=%r",
                                websocket_id, name, result)

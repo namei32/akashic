@@ -14,6 +14,7 @@ from scripts.akashic_release.ownership import (
     runtime_user_prefix,
 )
 from scripts.akashic_release.bridge import verify_bridge
+from scripts.akashic_release.host_plugins import prepare_host_plugins
 from scripts.akashic_release.image import prepare_core_image
 from scripts.akashic_release.manifest import read_json, write_json
 from scripts.akashic_release.model import ReleasePaths
@@ -32,12 +33,19 @@ def verify_host_prerequisites(*, mise: Path, run: Run) -> None:
         if shutil.which(name) is None
     ]
     if missing:
-        raise RuntimeError(f"宿主缺少安装依赖: {', '.join(missing)}")
+        raise RuntimeError(f"宿主缺少安装依赖: {', '.join(missing)}；按 README 先安装")
     if not mise.is_file() or not os.access(mise, os.X_OK):
-        raise RuntimeError(f"mise 不存在或不可执行: {mise}")
-    run(["docker", "compose", "version"], check=True, capture_output=True, text=True)
-    run(["docker", "buildx", "version"], check=True, capture_output=True, text=True)
-    run(["docker", "info"], check=True, capture_output=True, text=True)
+        raise RuntimeError(f"mise 不存在或不可执行: {mise}；按 README 先安装 mise（curl https://mise.run | sh）")
+    for command, hint in ((["docker", "info"], "当前用户连不上 Docker：确认 Docker 已启动，并把自己加入 docker 组后重新登录"),
+                          (["docker", "compose", "version"], "缺少 docker compose 插件（Debian/Ubuntu：docker-compose-v2 或 docker-compose-plugin）")):
+        if run(command, check=False, capture_output=True, text=True).returncode != 0:
+            raise RuntimeError(hint)
+
+
+# Core 接在共享服务网络上（维护者的外围服务也挂这里）；新机器没有这个网络就建一个空的。
+def ensure_services_network(*, name: str, run: Run) -> None:
+    if run(["docker", "network", "inspect", name], check=False, capture_output=True, text=True).returncode != 0:
+        run(["docker", "network", "create", name], check=True, capture_output=True, text=True)
 
 
 def prepare_generation(
@@ -97,6 +105,7 @@ def prepare_generation(
     try:
         with measure("release.checkout"):
             prepare_runtime_checkout(bootstrap_checkout, commit, source, origin)
+            prepare_host_plugins(source)
         with measure("release.permissions", artifact="source"):
             release_to_owner(source, uid=owner_uid, gid=owner_gid)
         with measure("release.image"):
@@ -130,6 +139,7 @@ def prepare_generation(
                 "runtimeCheckout": str(source),
                 "bridgePython": str(bridge_python),
                 "releaseRoot": str(paths.root),
+                "origin": origin,
             }
         )
         write_json(manifest_path, manifest)

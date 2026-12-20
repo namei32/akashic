@@ -13,13 +13,14 @@ ENV HOME=/home/huashen \
     AKASHIC_DISTRIBUTION=/opt/akashic/distribution \
     PLAYWRIGHT_BROWSERS_PATH=/opt/akashic/browsers
 
+# 慢网下 archive.archlinux.org 的签名文件常常几十秒才开始传；关掉 pacman 的 10 秒无数据超时，本机构建兜底不至于中途放弃。
 RUN printf '%s\n' \
         'CacheServer = https://mirrors.tuna.tsinghua.edu.cn/archlinux/$repo/os/$arch' \
         'CacheServer = https://mirrors.ustc.edu.cn/archlinux/$repo/os/$arch' \
         "Server = https://archive.archlinux.org/repos/${AKASHIC_ARCH_SNAPSHOT}/\$repo/os/\$arch" \
         > /etc/pacman.d/mirrorlist \
-    && pacman -Syyu --noconfirm \
-    && pacman -S --noconfirm --needed \
+    && pacman -Syyu --noconfirm --disable-download-timeout \
+    && pacman -S --noconfirm --needed --disable-download-timeout \
         ca-certificates \
         alsa-lib \
         at-spi2-core \
@@ -78,8 +79,6 @@ ARG AKASHIC_CORE_SHA256
 COPY core.tar /opt/akashic/distribution/core.tar
 COPY distribution.json /opt/akashic/distribution/distribution.json
 COPY bundles /opt/akashic/distribution/bundles
-COPY sources /opt/akashic/distribution/sources
-COPY *.bundle /opt/akashic/distribution/
 COPY Dockerfile.distribution /opt/akashic/distribution/Dockerfile.distribution
 COPY distribution-entrypoint.sh /opt/akashic/distribution/distribution-entrypoint.sh
 COPY distribution-entrypoint.sh /opt/akashic/distribution-entrypoint.sh
@@ -98,19 +97,13 @@ RUN test -n "${AKASHIC_SOURCE_COMMIT}" \
     && /opt/venv/bin/python -c "import akashic_sdk; assert akashic_sdk.__file__.startswith('/opt/akashic/source/sdk/python/src/')" \
     && node --version
 
-RUN --mount=type=cache,target=/root/.cache/pip \
-    export PIP_CACHE_DIR=/root/.cache/pip \
-    && mkdir -p /tmp/akashic-distribution-workspace /tmp/akashic-distribution-plugins \
-    && /opt/venv/bin/python /opt/akashic/source/scripts/distribution_runtime.py prepare-wheels \
-        --distribution /opt/akashic/distribution \
+RUN --network=none mkdir -p /tmp/akashic-distribution-workspace /tmp/akashic-distribution-plugins \
     && /opt/venv/bin/python /opt/akashic/source/scripts/install_plugin_distribution.py \
         --distribution /opt/akashic/distribution \
         --bundle /opt/akashic/distribution/bundles/base.toml \
         --workspace /tmp/akashic-distribution-workspace \
         --plugins-home /tmp/akashic-distribution-plugins \
         --verify-only \
-    && /opt/venv/bin/python /opt/akashic/source/scripts/distribution_runtime.py write-manifest-index \
-        --distribution /opt/akashic/distribution \
     && /opt/venv/bin/python /opt/akashic/source/scripts/distribution_runtime.py write \
         --distribution /opt/akashic/distribution \
         --output /opt/akashic/runtime-info.json \

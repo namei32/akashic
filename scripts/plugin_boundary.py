@@ -14,13 +14,14 @@ R5  已记录为「文档承诺、代码未实现」的名字必须保持不存�
 R6  同名 ServiceKey 只允许一处声明；公共合同必须明确值类型。
 R7～R8 Core key 只能由 Core 提供；Core 不导入插件合同。
 R9  Core 装配/宿主没有领域标识符或运行时字面量。
-R10 Core 固定为八个中立 key（0155 删除 executor 后），均由 Core 独占。
+R10 Core 固定为九个中立 key，均由 Core 独占。
 R11 SQLite 只由中立宿主/迁移函数打开；Web 框架只在 web_shell。
 R12 UI 宿主不点名插件：宿主插件只导入基础设施合同，聊天前端与宿主不按插件 ID 取用功能。
 R14 分层：每个插件在 `plugin_boundary.toml` 的 [tiers] 声明 core 或 extra；
     core 层插件不得 import extra 层插件的任何模块（含 contract）。
     已迁出 Core 的插件移到 [tiers].external（目录可以不存在，仍按 extra 层约束）；
     extra 仓库合成树根目录的 `extra_tiers.toml` 只能追加 extra 层（`extra = [...]`）。
+R15 插件依赖图必须为有向无环图（DAG / 严格下三角）：跨插件导入不得形成强连通环。
 
 比较 Git 基线时，公开模块清单与 Core 字面 key 声明只允许减少；
 不能通过扩大允许清单或登记新角色来绕过已有边界。
@@ -68,7 +69,7 @@ PLUGIN_ROOT = "plugins"
 
 # 冻结既有公开模块，不给目录内未来新增的实现自动授予公开资格。
 # 这是兼容清单，不证明其中每个对象已经原子化；扩张须单独评审 owner。
-# config_input/execution/requests 等窄合同的 owner
+# admission/channel_io/config_input/execution/requests/ui 六个窄合同的 owner
 # 与评审出处见 docs/design/plugin-boundary-foundation.md §9.37。
 PLUGIN_ALLOWED_MODULES = frozenset({
     "core.error_context",
@@ -76,9 +77,11 @@ PLUGIN_ALLOWED_MODULES = frozenset({
     # the host; it is not a business implementation or plugin-name exception.
     "agent.migrations.context",
     "agent.plugin_composition",
+    "agent.plugin_composition.admission",
     "agent.plugin_composition.config_input",
     "agent.plugin_composition.context",
     "agent.plugin_composition.credentials",
+    "agent.plugin_composition.deliveries",
     "agent.plugin_composition.diagnostics",
     "agent.plugin_composition.effect",
     "agent.plugin_composition.events",
@@ -169,6 +172,21 @@ def _resolve_relative(importer: str, level: int, module: str | None) -> str | No
     return ".".join(base) if base else None
 
 
+# 以源码内容为键缓存 AST 与预展开的节点序列（所有检查均只读，不修改 AST）。
+# 不按路径缓存文件内容，避免测试替换 REPO_ROOT 时读到旧树。
+_AST_CACHE: dict[str, tuple[ast.Module, tuple[ast.AST, ...]]] = {}
+
+
+def _parse_cached(source: str, filename: str) -> tuple[ast.Module, tuple[ast.AST, ...]]:
+    cached = _AST_CACHE.get(source)
+    if cached is not None:
+        return cached
+    tree = ast.parse(source, filename=filename)
+    entry = (tree, tuple(ast.walk(tree)))
+    _AST_CACHE[source] = entry
+    return entry
+
+
 def collect_imports(files: list[str], sources: dict[str, str] | None = None) -> list[Import]:
     """静态提取每个文件的 import 目标；语法错误直接失败而不是跳过。"""
 
@@ -178,21 +196,22 @@ def collect_imports(files: list[str], sources: dict[str, str] | None = None) -> 
     public_root = "agent.plugin_composition"
     root_path = "agent/plugin_composition/__init__.py"
     root_source = (REPO_ROOT / root_path).read_text(encoding="utf-8") if sources is None else sources[root_path]
-    root_tree = ast.parse(root_source, filename=root_path)
+    root_tree, _ = _parse_cached(root_source, root_path)
     root_exports = frozenset(ast.literal_eval(next(
         node.value for node in root_tree.body if isinstance(node, ast.Assign)
         and any(isinstance(target, ast.Name) and target.id == "__all__" for target in node.targets)
     )))
     # 2. 非公开名字拆成限定路径，交给既有 R2 和精确欠账检查。
+    roots = {PLUGIN_ROOT, *CORE_TOP_LEVELS}
     for rel in files:
         path = REPO_ROOT / rel
         try:
             source = path.read_text(encoding="utf-8") if sources is None else sources[rel]
-            tree = ast.parse(source, filename=rel)
+            tree, nodes = _parse_cached(source, rel)
         except SyntaxError as error:  # pragma: no cover - 仓库内不应出现
             raise SystemExit(f"无法解析 {rel}: {error}") from error
-        imports.extend(_literal_dynamic_imports(rel, tree))
-        for node in ast.walk(tree):
+        imports.extend(_literal_dynamic_imports(rel, tree, nodes))
+        for node in nodes:
             if isinstance(node, ast.Import):
                 for alias in node.names:
                     imports.append(Import(rel, alias.name))
@@ -202,7 +221,6 @@ def collect_imports(files: list[str], sources: dict[str, str] | None = None) -> 
                     if node.level else node.module
                 )
                 if resolved:
-                    roots = {PLUGIN_ROOT, *CORE_TOP_LEVELS}
                     if resolved not in roots or any(a.name == "*" for a in node.names):
                         imports.append(Import(rel, resolved, not node.level))
                     # 包入口可以把子模块藏在 names 中，不能只检查 node.module。
@@ -218,13 +236,18 @@ def collect_imports(files: list[str], sources: dict[str, str] | None = None) -> 
     return imports
 
 
-def _literal_dynamic_imports(rel: str, tree: ast.Module) -> list[Import]:
+def _literal_dynamic_imports(
+    rel: str,
+    tree: ast.Module,
+    nodes: tuple[ast.AST, ...] | None = None,
+) -> list[Import]:
     """检查字面动态导入及导入别名，不执行或推断计算式模块名。"""
 
+    walked = tuple(ast.walk(tree)) if nodes is None else nodes
     # 1. 只解析明确导入的入口；不做任意赋值、反射或数据流推断。
     loaders = {"__import__"}
     module_loaders: set[str] = set()
-    for node in ast.walk(tree):
+    for node in walked:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 if alias.name == "importlib":
@@ -242,7 +265,7 @@ def _literal_dynamic_imports(rel: str, tree: ast.Module) -> list[Import]:
 
     # 2. 字面绝对路径与普通相对 import_module 都进入同一条依赖规则。
     imports: list[Import] = []
-    for node in ast.walk(tree):
+    for node in walked:
         if not isinstance(node, ast.Call):
             continue
         loader = ast.unparse(node.func)
@@ -397,6 +420,71 @@ def check_cross_plugin(imports: list[Import]) -> list[Import]:
     return violations
 
 
+def check_plugin_dag(imports: list[Import]) -> list[str]:
+    """R15：插件间依赖图必须为有向无环图（DAG），不允许跨插件形成强连通环。"""
+
+    graph: dict[str, set[str]] = {}
+    for item in imports:
+        if not is_plugin_file(item.importer):
+            continue
+        own = plugin_package(item.importer)
+        target = module_plugin_package(item.module)
+        if own is None or target is None or own == target:
+            continue
+        src = own.split(".", 1)[1]
+        dst = target.split(".", 1)[1]
+        graph.setdefault(src, set()).add(dst)
+        graph.setdefault(dst, set())
+
+    index_counter = 0
+    stack: list[str] = []
+    on_stack: set[str] = set()
+    indices: dict[str, int] = {}
+    lowlink: dict[str, int] = {}
+    sccs: list[list[str]] = []
+
+    def strongconnect(node: str) -> None:
+        nonlocal index_counter
+        indices[node] = lowlink[node] = index_counter
+        index_counter += 1
+        stack.append(node)
+        on_stack.add(node)
+        for neighbor in sorted(graph.get(node, ())):
+            if neighbor not in indices:
+                strongconnect(neighbor)
+                lowlink[node] = min(lowlink[node], lowlink[neighbor])
+            elif neighbor in on_stack:
+                lowlink[node] = min(lowlink[node], indices[neighbor])
+        if lowlink[node] == indices[node]:
+            component: list[str] = []
+            while True:
+                member = stack.pop()
+                on_stack.remove(member)
+                component.append(member)
+                if member == node:
+                    break
+            if len(component) > 1:
+                sccs.append(sorted(component))
+
+    for node in sorted(graph):
+        if node not in indices:
+            strongconnect(node)
+
+    errors: list[str] = []
+    for scc in sorted(sccs):
+        scc_set = set(scc)
+        edges = [
+            f"{src}->{dst}"
+            for src in scc
+            for dst in sorted(graph.get(src, set()) & scc_set)
+        ]
+        errors.append(
+            f"R15: 插件依赖存在环（强连通分量 {len(scc)} 个插件）: {', '.join(scc)} "
+            f"（边: {', '.join(edges)}）"
+        )
+    return errors
+
+
 def _is_service_key_call(node: ast.AST, names: set[str], modules: set[str]) -> ast.Call | None:
     """识别 `ServiceKey[T]("name")` 形态，返回该调用节点。"""
 
@@ -422,15 +510,15 @@ def discover_service_keys(sources: dict[str, str] | None = None) -> dict[str, st
         if not is_core_file(rel):
             continue
         source = sources[rel] if sources is not None else (REPO_ROOT / rel).read_text(encoding="utf-8")
-        tree = ast.parse(source, filename=rel)
+        _, nodes = _parse_cached(source, rel)
         names = {"ServiceKey"}
         modules: set[str] = set()
-        for node in ast.walk(tree):
+        for node in nodes:
             if isinstance(node, ast.ImportFrom):
                 names.update(alias.asname or alias.name for alias in node.names if alias.name == "ServiceKey")
             elif isinstance(node, ast.Import):
                 modules.update(alias.asname or alias.name for alias in node.names)
-        for node in ast.walk(tree):
+        for node in nodes:
             call = _is_service_key_call(node, names, modules)
             if call is None:
                 continue
@@ -449,15 +537,16 @@ def check_shared_contracts() -> list[str]:
     for rel in source_python_files():
         if not (is_core_file(rel) or rel.startswith("plugins/")):
             continue
-        tree = ast.parse((REPO_ROOT / rel).read_text(encoding="utf-8"), filename=rel)
+        source = (REPO_ROOT / rel).read_text(encoding="utf-8")
+        _, nodes = _parse_cached(source, rel)
         names = {"ServiceKey"}
         modules: set[str] = set()
-        for node in ast.walk(tree):
+        for node in nodes:
             if isinstance(node, ast.ImportFrom):
                 names.update(alias.asname or alias.name for alias in node.names if alias.name == "ServiceKey")
             elif isinstance(node, ast.Import):
                 modules.update(alias.asname or alias.name for alias in node.names)
-        for node in ast.walk(tree):
+        for node in nodes:
             call = _is_service_key_call(node, names, modules)
             if call is None:
                 continue
@@ -469,10 +558,9 @@ def check_shared_contracts() -> list[str]:
                     or ast.unparse(call.func.slice) in {"Any", "object"}
                 ):
                     errors.append(f"R6: 公共合同必须明确值类型: {rel}:{call.lineno}")
-    # plugin.claim.* 是互不依赖的候选插件声明同一互斥角色的占位键，靠运行时 provide 唯一性冲突互斥。
     return errors + [f"R6: 公共合同 {name} 重复声明: {', '.join(paths)}"
             for name, paths in sorted(definitions.items())
-            if len(paths) > 1 and not name.startswith("plugin.claim.")]
+            if len(paths) > 1]
 
 
 def load_policy() -> dict[str, object]:
@@ -622,7 +710,7 @@ CORE_KEYS = frozenset({
 # 这里只允许宿主 journal、迁移回执、完整 release 备份；不授予业务表写入权。
 SQLITE_OWNERS = {
     "agent/plugins/reload_journal.py": {"inspect_existing", "_check_existing_schema", "_connect"},
-    "agent/migrations/runner.py": {"_read_baseline", "_save_baseline", "_read_applied_ids", "replace_workspace_baseline"},
+    "agent/migrations/runner.py": {"_read_baseline", "_save_baseline", "_read_applied_ids"},
     "agent/migrations/release_backup.py": {"_copy_db"},
     "migrations/core/20260921_01_plugin_update_input_ref.py": {"_copy_database", "_upgrade"},
     "migrations/core/20260928_01_plugin_config_updates.py": {"upgrade"},
@@ -642,12 +730,12 @@ def core_domain_findings(sources: dict[str, str]) -> set[str]:
     for rel, source in sources.items():
         if not (rel.startswith(("agent/plugin_composition/", "agent/plugins/", "bootstrap/")) or rel == "main.py"):
             continue
-        tree = ast.parse(source, filename=rel)
-        docs = {id(node.body[0].value) for node in ast.walk(tree)
+        _, nodes = _parse_cached(source, rel)
+        docs = {id(node.body[0].value) for node in nodes
                 if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
                 and node.body and isinstance(node.body[0], ast.Expr)
                 and isinstance(node.body[0].value, ast.Constant)}
-        for node in ast.walk(tree):
+        for node in nodes:
             value = None
             if isinstance(node, ast.Name):
                 value = node.id
@@ -692,10 +780,7 @@ def check_core_ownership(imports: list[Import], sources: dict[str, str], previou
         errors.extend(f"R9: 相对基线新增领域依赖: {item}"
                       for item in sorted(findings - core_domain_findings(previous)))
     if set(core_keys) != CORE_KEYS:
-        errors.append(
-            f"R10: Core 必须恰好声明 {len(CORE_KEYS)} 个 key; "
-            f"多余={sorted(set(core_keys) - CORE_KEYS)}, 缺少={sorted(CORE_KEYS - set(core_keys))}"
-        )
+        errors.append(f"R10: Core 必须恰好声明 9 个 key; 多余={sorted(set(core_keys) - CORE_KEYS)}, 缺少={sorted(CORE_KEYS - set(core_keys))}")
     capabilities = load_policy().get("capabilities", {})
     for key in core_keys:
         if capabilities.get(key, {}).get("role") != "core":
@@ -704,17 +789,19 @@ def check_core_ownership(imports: list[Import], sources: dict[str, str], previou
     for rel, source in sources.items():
         if not is_core_file(rel):
             continue
-        tree = ast.parse(source, filename=rel)
-        modules = {alias.asname or alias.name for node in ast.walk(tree) if isinstance(node, ast.Import)
+        _, nodes = _parse_cached(source, rel)
+        modules = {alias.asname or alias.name for node in nodes if isinstance(node, ast.Import)
                    for alias in node.names if alias.name == "sqlite3"}
-        calls = {alias.asname or alias.name for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)
+        calls = {alias.asname or alias.name for node in nodes if isinstance(node, ast.ImportFrom)
                  and node.module == "sqlite3" for alias in node.names if alias.name == "connect"}
+        if not modules and not calls:
+            continue
         owners = {}
-        for node in ast.walk(tree):
+        for node in nodes:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 for part in ast.walk(node):
                     owners[id(part)] = node.name
-        for node in ast.walk(tree):
+        for node in nodes:
             if not isinstance(node, ast.Call):
                 continue
             func = node.func
@@ -828,7 +915,8 @@ def ui_host_findings(files: dict[str, str], policy: dict[str, list[str]] | None 
         owner = plugin_package(rel)
         if owner is None or owner.removeprefix("plugins.") not in hosts:
             continue
-        for node in ast.walk(ast.parse(files[rel], filename=rel)):
+        _, nodes = _parse_cached(files[rel], rel)
+        for node in nodes:
             target = _names_plugin(node, identities - set(policy["infrastructure"]) - {owner.removeprefix("plugins.")})
             if target is not None:
                 findings.add(f"{rel} -> {target}")
@@ -852,11 +940,16 @@ def _scanned_roots(roots: list[str], files: dict[str, str]) -> set[str]:
     return {root for root in roots if any(rel.startswith(f"{root}/") for rel in files)}
 
 
-# R13：前端源码按 DSH 的方式归属——应用和模块都在 frontend/plugins/<插件>/ 下，
-# 共享的只能是 packages/ 里声明了 akashic.kind 的包（合同包另须写明提供它的插件）。
+# R13：前端源码归属与相对导入边界——
+# - 宿主外壳留在 frontend/plugins/<壳>/，业务插件前端归属到 plugins/<插件>/web/（迁移期允许旧 frontend/plugins/<插件>/，但禁止双份并存）；
+# - plugins/<插件>/web/ 内禁止通过相对路径穿透到 packages/.../src 或兄弟插件目录；
+# - 共享的只能是 packages/ 里声明了 akashic.kind 的包（合同包另须写明提供它的插件）。
+_JS_IMPORT_RE = re.compile(r"""(?:from\s+|import\s*\(\s*|import\s+)(["'])(\.[^"']+)\1""")
+
+
 def check_shared_layout() -> list[str]:
     listed = subprocess.run(
-        ["git", "ls-files", "--cached", "--others", "--exclude-standard", "--", "frontend", "packages"],
+        ["git", "ls-files", "--cached", "--others", "--exclude-standard", "--", "frontend", "packages", "plugins"],
         cwd=REPO_ROOT, capture_output=True, text=True, check=True,
     ).stdout.splitlines()
     plugins = {path.name for path in (REPO_ROOT / "plugins").iterdir() if path.is_dir()}
@@ -864,9 +957,37 @@ def check_shared_layout() -> list[str]:
     for owner in sorted({path.split("/")[1] for path in listed if path.startswith("frontend/")}):
         if owner != "plugins":
             errors.append(f"R13: frontend/ 下只允许 plugins/<插件名>/: frontend/{owner}")
-    for owner in sorted({path.split("/")[2] for path in listed if path.startswith("frontend/plugins/")}):
+    legacy_owners = {path.split("/")[2] for path in listed if path.startswith("frontend/plugins/") and len(path.split("/")) >= 3}
+    for owner in sorted(legacy_owners):
         if owner not in plugins:
             errors.append(f"R13: 前端目录没有对应的插件: frontend/plugins/{owner}")
+
+    # 检查 plugins/<name>/web/ 源码：禁止与旧 frontend/plugins/<name>/ 并存（computer 过渡迁移完毕前由 PR C 清理转发目录），
+    # 并禁止通过相对路径穿透到 packages/ 或其他插件目录。
+    web_owners: set[str] = set()
+    for rel in listed:
+        parts = rel.split("/")
+        if len(parts) >= 4 and parts[0] == "plugins" and parts[2] == "web" and "node_modules" not in parts:
+            owner = parts[1]
+            web_owners.add(owner)
+            if not rel.endswith((".ts", ".tsx", ".js", ".mjs")):
+                continue
+            source_path = REPO_ROOT / rel
+            if not source_path.is_file():
+                continue
+            plugin_web_root = (REPO_ROOT / "plugins" / owner / "web").resolve()
+            text = source_path.read_text(encoding="utf-8", errors="ignore")
+            for match in _JS_IMPORT_RE.finditer(text):
+                spec = match.group(2)
+                resolved = (source_path.parent / spec).resolve()
+                if not resolved.is_relative_to(plugin_web_root):
+                    errors.append(
+                        f"R13: 插件前端禁止相对路径穿透自身 web/ 目录（请改用正式 @akashic/* 包名）: {rel} -> {spec}"
+                    )
+    for owner in sorted(web_owners & legacy_owners):
+        # 迁移过渡：仅当两处都存在 index.tsx / plugin-ui.* 等真实入口时由构建器报错，此处在 Core 侧确保无业务插件双份并存。
+        if owner != "computer":
+            errors.append(f"R13: 插件同时存在 plugins/{owner}/web/ 与旧 frontend/plugins/{owner}/，请清理旧目录")
     for package in sorted({path.split("/")[1] for path in listed if path.startswith("packages/")}):
         manifest = REPO_ROOT / "packages" / package / "package.json"
         meta = json.loads(manifest.read_text(encoding="utf-8")).get("akashic") if manifest.is_file() else None
@@ -939,6 +1060,7 @@ def run_check(base: str | None = None) -> int:
     ui_errors, ui_count = check_ui_hosts(base, ui_known)
     errors.extend(ui_errors)
     errors.extend(check_shared_layout())
+    errors.extend(check_plugin_dag(imports))
     for rel, source_text in sorted(current_sources.items()):
         if is_plugin_file(rel):
             errors.extend(f"DRAIN: {item}" for item in check_drain_safety_source(source_text, rel))
@@ -956,8 +1078,8 @@ def run_check(base: str | None = None) -> int:
         f"R2={counts['R2']}/{len(baseline.get('R2', []))} "
         f"R3={counts['R3']}/{len(baseline.get('R3', []))} "
         f"R7=0 R8=0 R9={len(core_domain_findings(current_sources))}/{len(baseline.get('R9', []))} "
-        f"R10={len(CORE_KEYS)} R11=0 R12={ui_count}/{len(ui_known)} R13=0 "
-        f"R14={counts['R14']}/{len(baseline.get('R14', []))}（静态约束；不替代运行验收）"
+        f"R10=9 R11=0 R12={ui_count}/{len(ui_known)} R13=0 "
+        f"R14={counts['R14']}/{len(baseline.get('R14', []))} R15=0（静态约束；不替代运行验收）"
     )
     return 0
 
@@ -992,17 +1114,17 @@ def print_baseline() -> int:
 def capability_catalog() -> tuple[dict[str, str], dict[str, set[str]], dict[str, set[str]], set[str]]:
     """输出静态能力声明和调用位置；不导入插件，也不推断运行时激活状态。"""
     # 1. 收集字面 key、导入和简单别名，支持公共包的再导出。
-    trees = {
-        rel: ast.parse((REPO_ROOT / rel).read_text(encoding="utf-8"), filename=rel)
+    parsed = {
+        rel: _parse_cached((REPO_ROOT / rel).read_text(encoding="utf-8"), rel)
         for rel in source_python_files()
         if is_core_file(rel) or is_plugin_file(rel)
     }
     symbols: dict[tuple[str, str], str] = {}
     aliases: dict[tuple[str, str], tuple[str, str]] = {}
     declarations: dict[str, str] = {}
-    for rel, tree in trees.items():
+    for rel, (_, nodes) in parsed.items():
         module = rel.removesuffix(".py").replace("/", ".").removesuffix(".__init__")
-        for node in ast.walk(tree):
+        for node in nodes:
             if isinstance(node, ast.ImportFrom):
                 target = _resolve_relative(rel, node.level, node.module) if node.level else node.module
                 if target:
@@ -1031,9 +1153,9 @@ def capability_catalog() -> tuple[dict[str, str], dict[str, set[str]], dict[str,
     providers: dict[str, set[str]] = {}
     consumers: dict[str, set[str]] = {}
     unresolved: set[str] = set()
-    for rel, tree in trees.items():
+    for rel, (_, nodes) in parsed.items():
         module = rel.removesuffix(".py").replace("/", ".").removesuffix(".__init__")
-        for node in ast.walk(tree):
+        for node in nodes:
             expressions: list[ast.AST] = []
             table = consumers
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):

@@ -271,17 +271,33 @@ class ReloadJournal:
     def record_update_error(self, update_id: str, error: str) -> None:
         """保存实际失败原因，不把诊断写入伪装成发布或回退。"""
         with self._connect() as conn:
-            update_rollback.record_error(conn, update_id=update_id, error=error, now=_now())
+            changed = conn.execute(
+                "UPDATE plugin_updates SET error=?,updated_at=? WHERE update_id=?",
+                (error, _now(), update_id),
+            )
+            if changed.rowcount != 1:
+                raise KeyError(f"插件更新不存在: {update_id}")
 
     def require_contract_restart(self, update_id: str) -> None:
         """安装已提交且输入固定后记录重启要求，不改变安装恢复 phase。"""
         with self._connect() as conn:
-            update_rollback.require_contract_restart(conn, update_id=update_id)
+            changed = conn.execute(
+                "INSERT INTO plugin_contract_restarts(update_id) SELECT update_id FROM plugin_updates "
+                "WHERE update_id=? AND phase='committed' AND input_ref IS NOT NULL",
+                (update_id,),
+            )
+            if changed.rowcount != 1:
+                raise RuntimeError("合同重启要求需要已提交的安装与固定输入")
 
     def commit_update(self, update_id: str) -> None:
         """离线安装没有 runtime reload；安装 owner 核验完成后提交恢复点。"""
         with self._connect() as conn:
-            update_rollback.commit_offline(conn, update_id=update_id, now=_now())
+            changed = conn.execute(
+                "UPDATE plugin_updates SET phase='committed',updated_at=? WHERE update_id=? AND phase='armed' AND reload_tx_id IS NULL",
+                (_now(), update_id),
+            )
+            if changed.rowcount != 1:
+                raise RuntimeError("插件安装恢复点不能提交")
 
     def rollback_updates(self, plugins_home: Path, *, update_id: str | None = None, error: str = "update interrupted") -> None:
         """启动前或安装失败后恢复旧指针；已有提交不参加自动回退。"""
@@ -949,16 +965,13 @@ class ReloadJournal:
             self._append_event(conn, action.tx_id, cast(ReloadPhase, phase), detail, now)
             if committed is True:
                 update_rollback.commit(conn, action.tx_id, now)
-            else:
-                update_rollback.record_tx_error(
-                    conn,
-                    tx_id=action.tx_id,
-                    error=(
-                        "runtime selection not committed; installation needs explicit settlement"
-                        if committed is False
-                        else "runtime selection evidence unknown; explicit settlement required"
-                    ),
-                    now=now,
+            elif update_rollback.check_schema(conn):
+                # armed 是尚待安装 owner 结算，不谎称已经回退安装文件。
+                conn.execute(
+                    "UPDATE plugin_updates SET updated_at=?,error=? WHERE reload_tx_id=? AND phase='armed'",
+                    (now, "runtime selection not committed; installation needs explicit settlement"
+                     if committed is False else "runtime selection evidence unknown; explicit settlement required",
+                     action.tx_id),
                 )
 
     def _initialize(self) -> None:

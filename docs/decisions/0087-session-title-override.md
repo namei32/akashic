@@ -1,6 +1,6 @@
 # 0087 · 会话标题覆盖：显式管理状态，空值回到推导标题
 
-- 状态：accepted
+Status: proposed
 
 自动标题写入例外与当前值竞争策略由 [0101](0101-first-message-session-title.md) 补充。
 

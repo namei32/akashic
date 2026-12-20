@@ -1,14 +1,16 @@
 cff-version: 1.2.0
-message: "Cite this repository when referring to the independently maintained Akashic project."
-title: "Akashic"
+message: "If you use this software in your research, please cite it using the metadata below."
+title: "Akashic Agent"
 authors:
-  - family-names: "Wang"
-    given-names: "Pengju"
-    alias: "namei32"
   - family-names: "Wang"
     given-names: "Yuanzhe"
     alias: "kachofugetsu09"
-repository-code: "https://github.com/namei32/akashic"
+    orcid: ""
+    email: "2494946888@qq.com"
+version: "v0.1.1"
+date-released: 2026-06-14
+doi: ""
+repository-code: "https://github.com/kachofugetsu09/akashic-agent"
 license: "MIT"
 keywords:
   - "AI agent"
@@ -16,12 +18,14 @@ keywords:
   - "proactive perception"
   - "conversational AI"
   - "open source"
-references:
-  - type: software
-    title: "Akashic Agent: An Extensible Agent Framework with Persistent Memory and Proactive Perception"
-    authors:
-      - family-names: "Wang"
-        given-names: "Yuanzhe"
-        alias: "kachofugetsu09"
-    version: "v0.1.1"
-    repository-code: "https://github.com/kachofugetsu09/akashic-agent"
+preferred-citation:
+  type: software
+  authors:
+    - family-names: "Wang"
+      given-names: "Yuanzhe"
+      alias: "kachofugetsu09"
+  title: "Akashic Agent: An Extensible Agent Framework with Persistent Memory and Proactive Perception"
+  version: "v0.1.1"
+  year: 2026
+  publisher: "GitHub"
+  url: "https://github.com/kachofugetsu09/akashic-agent"
