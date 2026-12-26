@@ -9,6 +9,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 import threading
 from typing import TypeVar, cast
+from weakref import WeakKeyDictionary
 
 T = TypeVar("T")
 
@@ -33,9 +34,10 @@ class _FileIoState:
     slots: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(4))
     bulk_slots: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(2))
     users: int = 0
+    contended: bool = False
 
 
-_FILE_IO_SLOTS: dict[asyncio.AbstractEventLoop, _FileIoState] = {}
+_FILE_IO_SLOTS: WeakKeyDictionary[asyncio.AbstractEventLoop, _FileIoState] = WeakKeyDictionary()
 
 
 async def run_file_io(fn: Callable[[], T], *, bulk: bool = False) -> T:
@@ -48,6 +50,8 @@ async def run_file_io(fn: Callable[[], T], *, bulk: bool = False) -> T:
     state.users += 1
     slots = state.bulk_slots if bulk else state.slots
     executor = _bulk_executor() if bulk else None
+    if slots.locked():
+        state.contended = True
     try:
         async with slots:
             work = loop.run_in_executor(executor, copy_context().run, fn)
@@ -72,7 +76,8 @@ async def run_file_io(fn: Callable[[], T], *, bulk: bool = False) -> T:
             return result
     finally:
         state.users -= 1
-        if state.users == 0:
+        # A semaphore that had waiters holds its loop strongly, defeating the weak key.
+        if state.users == 0 and state.contended:
             del _FILE_IO_SLOTS[loop]
 
 
