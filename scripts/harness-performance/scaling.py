@@ -43,7 +43,7 @@ def _remove(path: Path) -> None:
 
 @dataclass
 class _Mock:
-    """零延迟 OpenAI 兼容 mock：带 LOOP 指令的请求按指令次数连续调用 shell，其余请求（摘要、标题）回一段正文。"""
+    """零延迟 OpenAI 兼容 mock：按 LOOP 指令调用 shell，压缩请求返回结构化摘要。"""
 
     issued: dict[str, int] = field(default_factory=dict)
     # 指令 -> 刚发出、尚未见到结果的调用 ID；下一请求必须以它的成功结果结尾。
@@ -57,6 +57,16 @@ class _Mock:
     def reply(self, body: dict[str, Any]) -> Iterator[dict[str, object]]:
         messages = cast(list[dict[str, Any]], body.get("messages") or [])
         tools = cast(list[dict[str, Any]], body.get("tools") or [])
+        # 压缩请求的转录里也可能出现 LOOP 指令。先按请求中的摘要模板分流，不改变工具循环计数。
+        if not tools and any(m.get("role") == "user" and "<template>\n## Goal" in _text(m.get("content"))
+                             for m in messages):
+            yield {"role": "assistant", "content": (
+                "## Goal\n- Run the requested number of shell ticks.\n\n"
+                "## Progress\n### Done\n- Earlier ticks are recorded in the tool history.\n\n"
+                "## Next Steps\n1. Continue the loop from the current tick count."
+            )}
+            yield {"finish": "stop"}
+            return
         names = [str(t["function"]["name"]) for t in tools if "function" in t]
         shell = next((name for name in names if name.endswith("shell")), None)
         loop = next((_text(m.get("content")) for m in reversed(messages)
