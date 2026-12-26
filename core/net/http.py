@@ -4,16 +4,21 @@ import asyncio
 import random
 import logging
 import math
+import os
+import ssl
+from functools import lru_cache
 import re
 import time
 from datetime import timezone
 from email.utils import parsedate_to_datetime
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Coroutine, Generator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from types import coroutine
 from typing import Any, Literal
 from urllib.parse import urljoin
 
+import certifi
 import httpx
 
 
@@ -70,6 +75,23 @@ def retry_after_time(value: str | None) -> float | None:
     return time.time() + seconds
 
 
+@lru_cache(maxsize=1)
+def _bundle_context(bundle: str, stamp: tuple[int, ...]) -> ssl.SSLContext:
+    return httpx.create_ssl_context(trust_env=False)
+
+
+def default_ssl_context(*, trust_env: bool = True) -> ssl.SSLContext:
+    """Share the default CA bundle for HTTP/1.1 clients. Callers must not customize it."""
+    # Explicit CA locations and key logs can change between clients, even at the same path.
+    if os.environ.get("SSLKEYLOGFILE") or (
+        trust_env and (os.environ.get("SSL_CERT_FILE") or os.environ.get("SSL_CERT_DIR"))
+    ):
+        return httpx.create_ssl_context(trust_env=trust_env)
+    bundle = certifi.where()
+    info = os.stat(bundle)
+    return _bundle_context(bundle, (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns))
+
+
 class HttpClient:
     """首个请求才建客户端；持有者显式关闭，配置检查不创建网络资源。"""
 
@@ -91,6 +113,30 @@ class HttpClient:
             await self._client.aclose()
 
 
+async def _next_line(lines: AsyncIterator[str]) -> str:
+    """将 anext 返回的可等待对象统一包装为支持 send 和 throw 的协程。"""
+    return await anext(lines)
+
+
+@coroutine
+def _resume_read(read: Coroutine[Any, Any, str], pending: Any) -> Generator[Any, Any, str]:
+    """把每次挂起交给当前任务处理，包括裸 yield。"""
+    try:
+        while True:
+            try:
+                value = yield pending
+            except GeneratorExit:
+                read.close()
+                raise
+            except BaseException as error:
+                # 把取消和 Future 异常传回原等待点。
+                pending = read.throw(error)
+            else:
+                pending = read.send(value)
+    except StopIteration as done:
+        return done.value
+
+
 class StreamProgress:
     """只累计等待上游的时间，由协议消费者确认有效进展。"""
 
@@ -109,11 +155,22 @@ class StreamProgress:
                 raise TimeoutError("stream progress timeout")
             started = loop.time()
             try:
-                async with asyncio.timeout(self._remaining):
-                    line = await anext(lines)
+                # 1. 缓冲行和同步结束无需定时器。
+                read = _next_line(lines)
+                try:
+                    pending = read.send(None)
+                except StopIteration as done:
+                    line = done.value
+                else:
+                    # 2. 期限从读取开始计算，在交给消费者之前结束。
+                    async with asyncio.timeout_at(started + self._remaining):
+                        line = await _resume_read(read, pending)
             except StopAsyncIteration:
                 return
             self._remaining -= loop.time() - started
+            # 同一轮事件循环中，就绪任务可能先于已到期的定时器执行。
+            if self._remaining <= 0:
+                raise TimeoutError("stream progress timeout")
             yield line
 
 
@@ -328,7 +385,7 @@ class SharedHttpResources:
 
     def __post_init__(self) -> None:
         # 两个客户端的 TLS 信任配置相同，共用一次 CA 加载。
-        ssl_context = httpx.create_ssl_context()
+        ssl_context = default_ssl_context()
         external_client = httpx.AsyncClient(
             verify=ssl_context,
             limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),

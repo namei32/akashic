@@ -222,11 +222,6 @@ plugin = "qq_sender@release"
 
 [rows."akasha"]
 plugin = "akasha@release"
-disabled = true
-
-[rows."default_memory"]
-plugin = "default_memory@release"
-config = { mode = "active" }
 
 [rows."watch"]
 plugin = "watch@release"
