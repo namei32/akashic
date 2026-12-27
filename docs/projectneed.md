@@ -859,10 +859,12 @@ Workload readiness 完成后，同一组合的 MCP 才能通过实际资源引�
 容器只运行这一个浏览器，没有桌面层；Agent 的 Browser Use 与 OpenCLI 都操作它及其唯一 profile，
 操作单位是标签。人工观看与操作使用 generation-bound H.264 WebSocket 通道；Chat 不能用截图、
 方向按钮或独立文字表单伪装成浏览器控制。
-持久身份由磁盘 profile 保存；首次使用按需启动浏览器。无实际操作满 10 分钟且 Agent Turn 与
-身份刷新都结束后允许释放；面板打开、轮询和自动重连不延长占用或唤醒。下一次使用恢复
-已保存身份，JS 绑定和页面运行状态重新初始化。启停与主 profile 的单 writer 由 Computer
-插件内唯一 owner 保证；释放失败不能继续启动第二个 writer。身份刷新结束后不留下它打开的页面。
+持久身份由磁盘 profile 保存。浏览器首次使用时启动，默认常驻；无人观看暂停串流，
+空闲的个人后台标签可冻结但不自动关闭，切回时唤醒。轮询和自动重连不启动浏览器。
+重启后使用同一 profile，按最近使用顺序恢复可安全重开的个人网页；不重放匿名、临时或
+未交接的 Agent 页，不复制 Cookie、表单或 JS 绑定。登录是否有效以站点为准，保活按站点
+判断和重试。启停与主 profile 的单 writer 由 Computer 插件内唯一 owner 保证；释放失败
+不能继续启动第二个 writer。身份刷新只清理能确认归属的临时页。
 见 [0084](decisions/0084-computer-keeps-identity-without-an-idle-desktop.md)、
 [0123](decisions/0123-computer-is-one-browser.md)；显示选择见
 [0088](decisions/0088-computer-streams-h264-over-dashboard-websocket.md)。
